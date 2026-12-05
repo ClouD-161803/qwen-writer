@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+uv.lock
+
+# The training corpus is Claudio's own writing and is never published.
+corpus/
+data/
+
+# Model artifacts
+*.gguf
+*.safetensors
+adapters/
+out/
+
+# Local-only files
+KICKOFF.md
+.DS_Store
