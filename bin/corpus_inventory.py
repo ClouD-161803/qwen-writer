@@ -37,6 +37,18 @@ KEMPF_PASSAGES = [
     ("1-Introduction.tex", 18),
     ("4-Numerical Example.tex", 138),
 ]
+# the sections of the MAE 541 paper that are Claudio's alone, per
+# references/voice-corpus.md: three whole sections and the appendix up to
+# line 568, with the section of Jack Schwartz after it excluded. each tuple
+# is the file, its first line, and its last line, with None for the end
+MAE541_SECTIONS = Path.home() / "Software/Projects/cr3bp-periodic-orbits/sections"
+MAE541_HIS = [
+    ("Cr3bp.tex", 1, None),
+    ("EquilibriumPoints.tex", 1, None),
+    ("InvariantManifolds.tex", 1, None),
+    ("Appendix.tex", 2, 568),
+]
+MAE546_MAIN = Path.home() / "Software/Projects/conformal-certificates/main.tex"
 
 ANCHOR_COMMIT = "40aa98a"
 ANCHOR_DIR = "02-concepts"
@@ -189,6 +201,19 @@ def kempf_stripped_sections():
     return texts
 
 
+def mae541_texts():
+    """Returns the MAE 541 sections that are Claudio's alone, as texts.
+
+    The line ranges come from references/voice-corpus.md.
+    """
+    texts = []
+    for name, first, last in MAE541_HIS:
+        lines = (MAE541_SECTIONS / name).read_text().splitlines(keepends=True)
+        text = "".join(lines[first - 1 : last])
+        texts.append((name, text))
+    return texts
+
+
 NAME_STOP = set(
     (
         "January February March April May June July August September October November December "
@@ -271,6 +296,9 @@ def main():
     tycho_text = TYCHO_PROPOSAL.read_text()
     dykstra_texts = kempf_stripped_sections()
     dykstra_words = sum(raw_words(text) for _, text in dykstra_texts)
+    mae541 = mae541_texts()
+    mae541_words = sum(raw_words(text) for _, text in mae541)
+    mae546_text = MAE546_MAIN.read_text()
 
     # Voice anchors: the concept notes as they were at the anchor commit.
     anchor_names = anchor_note_names()
@@ -346,7 +374,14 @@ def main():
         f"instructions/global AGENTS.md: raw {raw_words(GLOBAL_AGENTS_MD.read_text())}, "
         f"prose {prose_words([GLOBAL_AGENTS_MD])}"
     )
-    print("papers/MAE 541 and MAE 546: absent on this machine, pending the Overleaf URLs")
+    print(
+        f"papers/MAE 541, his sections ({len(mae541)} files): "
+        f"raw {mae541_words}, prose {prose_words_of_texts(mae541, 'mae541')}"
+    )
+    print(
+        f"papers/MAE 546, main.tex: raw {raw_words(mae546_text)}, "
+        f"prose {prose_words([MAE546_MAIN])}"
+    )
     print(f"unmarked and on no list (references, entities, inbox): {unlisted} raw words")
 
     print()
