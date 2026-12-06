@@ -15,7 +15,9 @@ fi
 if [ ! -x "$BASE/deps/llama.cpp/build/bin/llama-quantize" ]; then
     cmake -S "$BASE/deps/llama.cpp" -B "$BASE/deps/llama.cpp/build" \
         -DGGML_NATIVE=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF
-    cmake --build "$BASE/deps/llama.cpp/build" --config Release -j8
+    # only the quantizer is needed on della, and the full build breaks in
+    # its test targets
+    cmake --build "$BASE/deps/llama.cpp/build" --target llama-quantize -j8
 fi
 "$BASE/deps/llama.cpp/build/bin/llama-quantize" --version || true
 echo "merge build tools ready"
