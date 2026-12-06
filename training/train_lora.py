@@ -123,33 +123,51 @@ class Collator:
 def report_modules(model, peft_model):
     """Prints the LoRA coverage per layer type, per decision D16."""
     wrapped = set()
-    for name, module in peft_model.named_modules():
-        if name.endswith(".base_layer"):
-            wrapped.add(name[: -len(".base_layer")])
-    per_type = {}
+    for module in peft_model.modules():
+        base = getattr(module, "base_layer", None)
+        if base is not None:
+            wrapped.add(id(base))
     trainable = 0
     for name, param in peft_model.named_parameters():
         if param.requires_grad:
             trainable += param.numel()
+    per_type = {}
     layers = model.get_decoder().layers
     for index, layer in enumerate(layers):
         submodules = [n for n, _ in layer.named_modules()]
         has_full = any("self_attn" in n for n in submodules)
         kind = "full-attention" if has_full else "linear-attention"
         hits = [
-            n
-            for n, _ in layer.named_modules()
-            if n.split(".")[-1] in TARGET_MODULES and f"model.layers.{index}.{n}" in wrapped
+            n.split(".")[-1]
+            for n, module in layer.named_modules()
+            if n.split(".")[-1] in TARGET_MODULES and id(module) in wrapped
         ]
-        entry = per_type.setdefault(kind, {"layers": 0, "matched": 0})
+        entry = per_type.setdefault(
+            kind, {"layers": 0, "matched": 0, "names": {}}
+        )
         entry["layers"] += 1
         entry["matched"] += len(hits)
+        for name in hits:
+            entry["names"][name] = entry["names"].get(name, 0) + 1
     print(f"trainable parameters: {trainable / 1e6:.1f} million")
+    components = {}
+    for name, module in peft_model.named_modules():
+        if getattr(module, "base_layer", None) is None:
+            continue
+        parts = name.split(".")
+        while parts and parts[0] in ("base_model", "model"):
+            parts = parts[1:]
+        key = ".".join(parts[:2]) or "root"
+        components[key] = components.get(key, 0) + 1
+    for key, count in sorted(components.items()):
+        print(f"wrapped under {key}: {count} modules")
     for kind, entry in sorted(per_type.items()):
+        names = ", ".join(f"{k} x{v}" for k, v in sorted(entry["names"].items()))
         print(
             f"{kind}: {entry['layers']} layers, {entry['matched']} matched modules "
             f"of at most {entry['layers'] * len(TARGET_MODULES)}"
         )
+        print(f"  matched names: {names or 'none'}")
 
 
 def main():
