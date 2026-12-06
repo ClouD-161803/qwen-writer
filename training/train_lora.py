@@ -281,7 +281,6 @@ def main():
         gradient_checkpointing=True,
         remove_unused_columns=False,
         dataloader_num_workers=2,
-        save_safetensors=True,
     )
     trainer = Trainer(
         model=peft_model,
