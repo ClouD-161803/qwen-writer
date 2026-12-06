@@ -14,7 +14,9 @@
 # Full 16-bit LoRA run on one 80 GB GPU. RANK and DROPOUT come from the
 # hand-back after the smoke run (decision D16), and the defaults are the
 # proposal of the skeptic review. The adapter and the loss curve land in
-# out/adapter, and the merged weights are a later build artifact.
+# out/adapter$TAG, and the merged weights are a later build artifact. TAG is
+# empty for the first iteration and "-2" for the second, whose dataset is
+# read from in/data$TAG, so that an iteration never overwrites another.
 set -e
 BASE=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer
 export HF_HOME=$BASE/deps/hf
@@ -28,10 +30,10 @@ nvidia-smi
 cd "$BASE/src/qwen-writer"
 python training/train_lora.py \
     --model "$SNAP" \
-    --data-dir "$BASE/in/data" \
+    --data-dir "$BASE/in/data${TAG:-}" \
     --cache "$BASE/deps/hf" \
     --rank "${RANK:-8}" \
     --dropout "${DROPOUT:-0.05}" \
     --lr 1e-4 \
     --epochs 1 \
-    --out "$BASE/out/adapter"
+    --out "$BASE/out/adapter${TAG:-}"

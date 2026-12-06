@@ -13,8 +13,10 @@
 # adapter stays the source of truth, and the merged weights are a build
 # artifact for serving and publishing. The gguf package, the llama.cpp
 # clone, and its build come from jobs/setup_merge.sh on the login node,
-# which is the only node with internet access.
+# which is the only node with internet access. TAG selects the iteration, as
+# in jobs/train.sh.
 set -e
+TAG=${TAG:-}
 BASE=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer
 export HF_HOME=$BASE/deps/hf
 export HF_HUB_OFFLINE=1
@@ -24,15 +26,15 @@ module load anaconda3/2026.7
 source "$BASE/deps/venv/bin/activate"
 
 python "$BASE/src/qwen-writer/training/merge_lora.py" \
-    --model "$SNAP" --adapter "$BASE/out/adapter" --out "$BASE/out/merged" \
+    --model "$SNAP" --adapter "$BASE/out/adapter$TAG" --out "$BASE/out/merged$TAG" \
     --cache "$BASE/deps/hf"
 
 python "$BASE/deps/llama.cpp/convert_hf_to_gguf.py" \
-    "$BASE/out/merged" --outfile "$BASE/out/merged-f16.gguf" --outtype f16
+    "$BASE/out/merged$TAG" --outfile "$BASE/out/merged$TAG-f16.gguf" --outtype f16
 
 "$BASE/deps/llama.cpp/build/bin/llama-quantize" \
-    "$BASE/out/merged-f16.gguf" "$BASE/out/qwen-writer-27b-q4_k_m.gguf" Q4_K_M
+    "$BASE/out/merged$TAG-f16.gguf" "$BASE/out/qwen-writer-27b$TAG-q4_k_m.gguf" Q4_K_M
 "$BASE/deps/llama.cpp/build/bin/llama-quantize" \
-    "$BASE/out/merged-f16.gguf" "$BASE/out/qwen-writer-27b-q6_k.gguf" Q6_K
+    "$BASE/out/merged$TAG-f16.gguf" "$BASE/out/qwen-writer-27b$TAG-q6_k.gguf" Q6_K
 ls -lh "$BASE/out"
 echo "merge and quantization complete"
