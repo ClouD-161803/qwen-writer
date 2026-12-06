@@ -3,19 +3,20 @@
 
 Every sample is one conversation of three turns: a system prompt fixed per
 register and task type, a synthesized user turn, and his text verbatim as
-the assistant turn. The user turn of a standalone sample carries the facts
-of its target (D11). The rewrite samples pair a de-styled draft or an
-identity draft with his text (D8). The self-replay samples carry a system
-prompt of their own (D9). The chat register is built on the sample that
-Claudio approved on 2026-12-06, under a system prompt of its own, capped at
-about 12 percent of the assistant words, with notes as the default
-register.
+the assistant turn. A standalone sample is one passage of a section, and its
+user turn has the facts of the passage in neutral wording (D11), from
+bin/extract_facts.py. In a rewrite sample a de-styled draft or an identity
+draft of a whole section is paired with his text (D8). The self-replay
+samples have a system prompt of their own (D9). The chat register is built
+on the sample that Claudio approved on 2026-12-06, under a system prompt of
+its own, capped at about 12 percent of the assistant words, with notes as
+the default register.
 
 The splits follow corpus/split.json by section (D10). Samples are written
 as JSONL under data/ with their metadata. The chat template of Qwen3.8 with
-thinking disabled is applied later, at training time, so that one tokenizer,
-the one of the training run, is the single source of the template. Aggregate
-statistics land in data/stats.json for the public README.
+thinking disabled is applied later, at training time, so that the tokenizer
+of the training run is the single source of the template. Aggregate
+statistics are written to data/stats.json for the public README.
 """
 
 import json
@@ -24,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ollama_client as ollama
+from extract_facts import passage_key, passages_of
 
 REPO = Path(__file__).resolve().parent.parent
 DOTFILES_RULES = Path(
@@ -114,7 +116,7 @@ def standalone_user_turn(section, facts):
 def main():
     sections = {s["id"]: s for s in json.loads((REPO / "corpus/sections.json").read_text())}
     split = json.loads((REPO / "corpus/split.json").read_text())
-    facts = ollama.load_json(REPO / "corpus/facts.json", {})
+    facts = ollama.load_json(REPO / "corpus/facts-neutral.json", {})
     destyled = ollama.load_json(REPO / "corpus/destyled.json", {})
     replay = ollama.load_json(REPO / "corpus/self_replay.json", {})
     rules = rules_text()
@@ -129,23 +131,23 @@ def main():
     for kind in ("train", "validation", "test"):
         for sid in split[kind]:
             section = sections[sid]
-            if section["words"] < MIN_STANDALONE_WORDS:
-                continue
-            points = facts.get(sid)
-            if not points:
-                continue
-            samples[kind].append(
-                {
-                    "system": systems[(section["register"], "standalone")],
-                    "user": standalone_user_turn(section, points),
-                    "assistant": section["text"],
-                    "meta": {
-                        "kind": "standalone",
-                        "register": section["register"],
-                        "section": sid,
-                    },
-                }
-            )
+            for k, passage in enumerate(passages_of(section["text"], MIN_STANDALONE_WORDS)):
+                points = facts.get(passage_key(passage))
+                if not points:
+                    continue
+                samples[kind].append(
+                    {
+                        "system": systems[(section["register"], "standalone")],
+                        "user": standalone_user_turn(section, points),
+                        "assistant": passage,
+                        "meta": {
+                            "kind": "standalone",
+                            "register": section["register"],
+                            "section": sid,
+                            "passage": k,
+                        },
+                    }
+                )
             exposures[sid] = exposures.get(sid, 0) + 1
 
     for sid, draft in sorted(destyled.items()):
