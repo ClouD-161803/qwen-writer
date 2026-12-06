@@ -13,8 +13,10 @@
 
 # Full 16-bit LoRA run on one 80 GB GPU. RANK and DROPOUT come from the
 # hand-back after the smoke run (decision D16), and the defaults are the
-# proposal of the skeptic review. LR is 1e-4 unless set, as confirmed at the
-# same hand-back. The adapter and the loss curve land in out/adapter$TAG, and
+# proposal of the skeptic review. LR is 1e-4 and EPOCHS 1 unless set, as
+# confirmed at the same hand-back. SKIP_KINDS leaves sample kinds out of the
+# train split, so that no passage is seen more than three times (D2) when
+# EPOCHS is 3. The adapter and the loss curve land in out/adapter$TAG, and
 # the merged weights are a later build artifact. TAG is empty for the first
 # iteration and "-2" or "-3" for the later ones, whose dataset is read from
 # in/data$TAG, so that an iteration never overwrites another.
@@ -36,5 +38,6 @@ python training/train_lora.py \
     --rank "${RANK:-8}" \
     --dropout "${DROPOUT:-0.05}" \
     --lr "${LR:-1e-4}" \
-    --epochs 1 \
+    --epochs "${EPOCHS:-1}" \
+    --skip-kinds "${SKIP_KINDS:-}" \
     --out "$BASE/out/adapter${TAG:-}"

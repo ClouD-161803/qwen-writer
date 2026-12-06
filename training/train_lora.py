@@ -61,6 +61,11 @@ def parse_args():
     parser.add_argument("--out", default="out/adapter")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--cache", default=None)
+    parser.add_argument(
+        "--skip-kinds",
+        default="",
+        help="comma-separated sample kinds left out of the train split, never of validation",
+    )
     return parser.parse_args()
 
 
@@ -242,10 +247,13 @@ def main():
         print("smoke run complete")
         return 0
 
+    skipped = set(filter(None, args.skip_kinds.split(",")))
     train_encoded = [
         encode_sample(tokenizer, template_kwargs, s)
         for s in load_samples(args.data_dir, "train")
+        if s["meta"]["kind"] not in skipped
     ]
+    print(f"{len(train_encoded)} train samples, without {sorted(skipped)}", flush=True)
     val_encoded = [
         encode_sample(tokenizer, template_kwargs, s)
         for s in load_samples(args.data_dir, "validation")
