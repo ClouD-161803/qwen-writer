@@ -1,0 +1,32 @@
+#!/bin/bash
+#SBATCH --job-name=qw-train
+#SBATCH --output=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer/jobs/%x_%j.out
+#SBATCH --error=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer/jobs/%x_%j.err
+#SBATCH --partition=gpu
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --gres=gpu:1
+#SBATCH --time=02:00:00
+
+# Full 16-bit LoRA run on one 80 GB GPU. RANK and DROPOUT come from the
+# hand-back after the smoke run (decision D16), and the defaults are the
+# proposal of the skeptic review. The adapter and the loss curve land in
+# out/adapter, and the merged weights are a later build artifact.
+set -e
+BASE=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer
+export HF_HOME=$BASE/deps/hf
+export TOKENIZERS_PARALLELISM=false
+module load anaconda3/2026.7
+source "$BASE/deps/venv/bin/activate"
+nvidia-smi
+cd "$BASE/src/qwen-writer"
+python training/train_lora.py \
+    --data-dir "$BASE/in/data" \
+    --cache "$BASE/deps/hf" \
+    --rank "${RANK:-8}" \
+    --dropout "${DROPOUT:-0.05}" \
+    --lr 1e-4 \
+    --epochs 1 \
+    --out "$BASE/out/adapter"
