@@ -10,21 +10,17 @@
 #SBATCH --gres=gpu:1
 #SBATCH --time=00:59:00
 
-# Smoke run on one GPU: builds the environment once, loads Qwen3.8-27B in
-# 16-bit, attaches the LoRA adapter, prints the matched modules per layer
-# type, runs three steps, and reports the peak memory. The numbers feed the
-# LoRA-versus-QLoRA choice and the rank of the hand-back.
+# Smoke run on one GPU: loads Qwen3.8-27B in 16-bit, attaches the LoRA
+# adapter, prints the matched modules per layer type, runs three steps, and
+# reports the peak memory. The numbers feed the LoRA-versus-QLoRA choice and
+# the rank of the hand-back. The environment and the model come from
+# jobs/setup_env.sh, run on the login node beforehand.
 set -e
 BASE=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer
 export HF_HOME=$BASE/deps/hf
 export TOKENIZERS_PARALLELISM=false
 module load anaconda3/2026.7
-if [ ! -d "$BASE/deps/venv" ]; then
-    python -m venv "$BASE/deps/venv"
-fi
 source "$BASE/deps/venv/bin/activate"
-pip install -q --upgrade pip
-pip install -q torch transformers peft accelerate datasets huggingface_hub flash-linear-attention
 python - <<'EOF'
 import torch, transformers, peft
 print("torch", torch.__version__, "cuda", torch.version.cuda)
