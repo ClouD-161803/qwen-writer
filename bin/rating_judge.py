@@ -12,7 +12,9 @@ picks the passage written by a person. For the facts guard, the judge
 checks each passage against the facts of its task and lists the kept, the
 changed, and the invented facts. The lint guard is measured with
 prose-lint, as errors and warnings per 1,000 words, with the held-out
-passages of Claudio as the reference.
+passages of Claudio as the reference. His held-out passages are judged as a
+third model, for the ceiling of the voice rate against the control and for
+the facts that the judge reports as invented in a passage of his own.
 
 Every pair is judged in both orders of its sides, and a pick counts as a
 half per order. Every answer of the judge is stored in
@@ -47,6 +49,7 @@ PROSE_LINT = "/Users/claudiovestini/git/dotfiles/bin/prose-lint"
 JUDGE = "gpt-oss:120b"
 SEED = 20261206
 CONTROL = "control"
+HIS = "his"
 EXEMPLAR_WORDS = (60, 250)
 
 VOICE_PROMPT = """Three passages by one author:
@@ -245,12 +248,14 @@ def main():
     models = (CONTROL, tuned)
     tasks = ollama.load_json(TASKS, {})["writing"]
     outputs = {name: ollama.load_json(OUTPUTS / f"{name}.json", {}) for name in models}
+    outputs[HIS] = {t["id"]: t["passage"] for t in tasks}
     judgments = ollama.load_json(JUDGMENTS, {})
     report = {
         "tasks": len(tasks),
         "voice_rate": voice_rate(tuned, tasks, outputs, judgments),
+        "voice_ceiling": voice_rate(HIS, tasks, outputs, judgments),
         "human_rate": {n: human_rate(n, tasks, outputs, judgments) for n in models},
-        "facts": {n: facts_guard(n, tasks, outputs, judgments) for n in models},
+        "facts": {n: facts_guard(n, tasks, outputs, judgments) for n in (*models, HIS)},
         "lint": {
             "his": lint_guard("his", [t["passage"] for t in tasks]),
             **{
@@ -273,6 +278,9 @@ def main():
             f"{facts['invented']} invented, {lint['errors']} lint errors and "
             f"{lint['warnings']} warnings over {lint['words']} words"
         )
+    ceiling, facts = report["voice_ceiling"], report["facts"][HIS]
+    print(f"his held-out passages: picked over the control in {ceiling['picks']:g} of "
+          f"{ceiling['pairs']} ({ceiling['split']} split), {facts['invented']} facts invented")
     his = report["lint"]["his"]
     print(f"his held-out passages: {his['errors']} lint errors and {his['warnings']} warnings "
           f"over {his['words']} words")
