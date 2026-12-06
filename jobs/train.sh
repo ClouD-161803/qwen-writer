@@ -17,12 +17,16 @@
 set -e
 BASE=/scratch/gpfs/RYNE/cv0984/agent/qwen-writer
 export HF_HOME=$BASE/deps/hf
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
+SNAP=$(ls -d "$BASE"/deps/hf/hub/models--Qwen--Qwen3.8-27B/snapshots/*/ | head -n 1)
 module load anaconda3/2026.7
 source "$BASE/deps/venv/bin/activate"
 nvidia-smi
 cd "$BASE/src/qwen-writer"
 python training/train_lora.py \
+    --model "$SNAP" \
     --data-dir "$BASE/in/data" \
     --cache "$BASE/deps/hf" \
     --rank "${RANK:-8}" \
