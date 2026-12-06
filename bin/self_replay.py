@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ollama
+import ollama_client as ollama
 
 REPO = Path(__file__).resolve().parent.parent
 SELF_REPLAY = REPO / "corpus" / "self_replay.json"
