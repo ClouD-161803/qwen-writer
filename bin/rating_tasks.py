@@ -5,10 +5,10 @@ The tasks are the writing prompts of the validation and test sections,
 built the same way as the standalone samples of the training set. The
 rating therefore compares the models on text they never trained on, and the
 same tasks serve every iteration without ever entering training (D14).
-Each task carries its register, its system prompt, and its facts-based
-user turn. A second list holds 15 general prompts for the spot check,
-drawn fresh from the base model, disjoint from the self-replay pool. The
-outputs are written to corpus/rating-tasks.json.
+Each task is stored with its register, its system prompt, and its
+facts-based user turn. A second list of 15 general prompts serves the spot
+check, drawn fresh from the base model, disjoint from the self-replay
+pool. The outputs are written to corpus/rating-tasks.json.
 """
 
 import json
