@@ -122,11 +122,8 @@ class Collator:
 
 def report_modules(model, peft_model):
     """Prints the LoRA coverage per layer type, per decision D16."""
-    wrapped = set()
-    for module in peft_model.modules():
-        base = getattr(module, "base_layer", None)
-        if base is not None:
-            wrapped.add(id(base))
+    import torch.nn as nn
+
     trainable = 0
     for name, param in peft_model.named_parameters():
         if param.requires_grad:
@@ -140,15 +137,21 @@ def report_modules(model, peft_model):
         hits = [
             n.split(".")[-1]
             for n, module in layer.named_modules()
-            if n.split(".")[-1] in TARGET_MODULES and id(module) in wrapped
+            if n.split(".")[-1] in TARGET_MODULES and hasattr(module, "base_layer")
         ]
         entry = per_type.setdefault(
-            kind, {"layers": 0, "matched": 0, "names": {}}
+            kind, {"layers": 0, "matched": 0, "names": {}, "example": None}
         )
         entry["layers"] += 1
         entry["matched"] += len(hits)
         for name in hits:
             entry["names"][name] = entry["names"].get(name, 0) + 1
+        if entry["example"] is None:
+            entry["example"] = [
+                f"{n} ({type(m).__name__})"
+                for n, m in layer.named_modules()
+                if isinstance(m, (nn.Linear, nn.Conv1d, nn.Conv2d))
+            ]
     print(f"trainable parameters: {trainable / 1e6:.1f} million")
     components = {}
     for name, module in peft_model.named_modules():
@@ -168,6 +171,7 @@ def report_modules(model, peft_model):
             f"of at most {entry['layers'] * len(TARGET_MODULES)}"
         )
         print(f"  matched names: {names or 'none'}")
+        print(f"  leaf modules: {', '.join(entry['example'])}")
 
 
 def main():
