@@ -28,6 +28,10 @@ from transformers import (
 )
 
 MODEL_ID = "Qwen/Qwen3.8-27B"
+# The seven standard names cover the 16 full-attention layers. The 48
+# Gated DeltaNet layers name their projections differently, hence the five
+# extra suffixes, which Claudio approved for the full run on 2026-12-06.
+# The tiny conv1d of the DeltaNet layers stays out.
 TARGET_MODULES = [
     "q_proj",
     "k_proj",
@@ -36,6 +40,11 @@ TARGET_MODULES = [
     "gate_proj",
     "up_proj",
     "down_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
 ]
 
 

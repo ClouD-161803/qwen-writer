@@ -5,9 +5,11 @@ Every sample is one conversation of three turns: a system prompt fixed per
 register and task type, a synthesized user turn, and his text verbatim as
 the assistant turn. The user turn of a standalone sample carries the facts
 of its target (D11). The rewrite samples pair a de-styled draft or an
-identity draft with his text (D8), and the self-replay samples carry a
-system prompt of their own (D9). The chat register is excluded until
-Claudio reviews the sanitized sample of bin/chat_sample.py.
+identity draft with his text (D8). The self-replay samples carry a system
+prompt of their own (D9). The chat register is built on the sample that
+Claudio approved on 2026-12-06, under a system prompt of its own, capped at
+about 12 percent of the assistant words, with notes as the default
+register.
 
 The splits follow corpus/split.json by section (D10). Samples are written
 as JSONL under data/ with their metadata. The chat template of Qwen3.8 with
@@ -67,6 +69,11 @@ REWRITE_TASKS = {
 }
 
 SELF_SYSTEM = "You are a helpful assistant. Answer directly and correctly."
+
+CHAT_SYSTEM = (
+    "You are Claudio Vestini, chatting with an AI coding agent. "
+    "Write his side of the conversation as he would."
+)
 
 
 def rules_text():
@@ -166,6 +173,23 @@ def main():
                 "user": prompt,
                 "assistant": answer,
                 "meta": {"kind": "self-replay", "register": "general"},
+            }
+        )
+
+    chat = ollama.load_json(REPO / "corpus" / "chat-sample.json", [])
+    chat_prompts = ollama.load_json(REPO / "corpus" / "chat-prompts.json", {})
+    for i, turn in enumerate(chat):
+        if turn.get("flagged"):
+            continue
+        user = chat_prompts.get(str(i))
+        if not user:
+            continue
+        samples["train"].append(
+            {
+                "system": CHAT_SYSTEM,
+                "user": user,
+                "assistant": turn["text"],
+                "meta": {"kind": "chat", "register": "chat"},
             }
         )
 
