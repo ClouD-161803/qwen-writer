@@ -3,9 +3,11 @@
 
 Every writing task is sent with its register system prompt, the same one
 used in training, and every general prompt with the plain self-replay
-prompt, both with thinking off (D11, D9). The outputs are written to
-corpus/rating-outputs/<name>.json keyed by task id, and the run resumes:
-tasks with a passage already are skipped.
+prompt, both with thinking off (D11, D9). With --control, the writing
+tasks are sent with the control prompt of T8 instead, meaning the rules and
+the three anchor exemplars, since the control is the untrained base. The
+outputs are written to corpus/rating-outputs/<name>.json keyed by task id,
+and the run resumes: tasks with a passage already are skipped.
 """
 
 import json
@@ -16,15 +18,29 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ollama
-from build_dataset import SELF_SYSTEM
+from build_dataset import SELF_SYSTEM, rules_text
 
 REPO = Path(__file__).resolve().parent.parent
 TASKS = REPO / "corpus" / "rating-tasks.json"
 OUTPUTS = REPO / "corpus" / "rating-outputs"
+SECTIONS = REPO / "corpus" / "sections.json"
+SPLIT = REPO / "corpus" / "split.json"
 
 CHAT = "http://localhost:11434/api/chat"
 NUM_PREDICT = 900
 TEMPERATURE = 0.3
+
+
+def control_system():
+    """Returns the control prompt of T8: the rules and three anchor exemplars."""
+    sections = {s["id"]: s for s in json.loads(SECTIONS.read_text())}
+    split = json.loads(SPLIT.read_text())
+    exemplars = "\n\n".join(sections[sid]["text"] for sid in split["control_exemplars"])
+    return (
+        "You write in the voice of the author of the three passages below. "
+        "Follow the writing rules exactly.\n\n"
+        f"{rules_text()}\n\nPassages by the author:\n\n{exemplars}"
+    )
 
 
 def chat(model, system, user):
@@ -58,14 +74,17 @@ def chat(model, system, user):
 def main():
     name = sys.argv[1]
     model = sys.argv[2]
+    control = "--control" in sys.argv[3:]
     tasks = ollama.load_json(TASKS, {})
     OUTPUTS.mkdir(exist_ok=True)
     outputs = ollama.load_json(OUTPUTS / f"{name}.json", {})
+    writing_system = control_system() if control else None
 
     for task in tasks.get("writing", []):
         if task["id"] in outputs:
             continue
-        outputs[task["id"]] = chat(model, task["system"], task["user"])
+        system = writing_system or task["system"]
+        outputs[task["id"]] = chat(model, system, task["user"])
         ollama.save_json(OUTPUTS / f"{name}.json", outputs)
     for i, prompt in enumerate(tasks.get("general", [])):
         key = f"general-{i}"
