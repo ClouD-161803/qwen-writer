@@ -16,7 +16,8 @@
 # proposal of the skeptic review. LR is 1e-4 and EPOCHS 1 unless set, as
 # confirmed at the same hand-back. SKIP_KINDS leaves sample kinds out of the
 # train split, so that no passage is seen more than three times (D2) when
-# EPOCHS is 3. The adapter and the loss curve land in out/adapter$TAG, and
+# EPOCHS is 3. Set it in the environment of sbatch, since --export splits
+# its list on commas. The adapter and the loss curve land in out/adapter$TAG, and
 # the merged weights are a later build artifact. TAG is empty for the first
 # iteration and "-2" or "-3" for the later ones, whose dataset is read from
 # in/data$TAG, so that an iteration never overwrites another.
