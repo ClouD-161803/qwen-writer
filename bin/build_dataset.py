@@ -5,8 +5,14 @@ Every sample is one conversation of three turns: a system prompt fixed per
 register and task type, a synthesized user turn, and his text verbatim as
 the assistant turn. A standalone sample is one passage of a section, and its
 user turn has the facts of the passage in neutral wording (D11), from
-bin/extract_facts.py. In a rewrite sample a de-styled draft or an identity
-draft of a whole section is paired with his text (D8). The self-replay
+bin/extract_facts.py. In a rewrite sample a plain-prose draft or an identity
+draft of a passage is paired with his text (D8), from bin/destyle.py, and a
+passage with a draft is left out of the standalone samples, so that each
+passage is seen once per epoch. In the train split the paper targets are
+taken with the symbol edits of corpus/symbol-edits/, where every bare
+symbol is named in words, per rule 16 of WRITING.md. The validation and
+test splits are left as he wrote them, so that the validation losses stay
+comparable across iterations. The self-replay
 samples have a system prompt of their own (D9). The chat register is built
 on the sample that Claudio approved on 2026-12-06, under a system prompt of
 its own, capped at about 12 percent of the assistant words, with notes as
@@ -20,6 +26,7 @@ statistics are written to data/stats.json for the public README.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -32,6 +39,7 @@ DOTFILES_RULES = Path(
     "/Users/claudiovestini/git/dotfiles/instructions/writing/WRITING.md"
 )
 DATA = REPO / "data"
+SYMBOL_EDITS = REPO / "corpus" / "symbol-edits"
 
 MIN_STANDALONE_WORDS = 20
 
@@ -97,6 +105,36 @@ def clean_heading(heading):
     return heading
 
 
+def paragraphs(text):
+    return [p.strip("\n") for p in re.split(r"\n\s*\n", text) if p.strip()]
+
+
+def paragraph_edits(original, edited):
+    """Returns the edited text of each changed paragraph of a section, keyed by the original.
+
+    Raises ValueError if the edit merged or split paragraphs, since the facts
+    and the drafts are keyed by the passages of the original.
+    """
+    before, after = paragraphs(original), paragraphs(edited)
+    if len(before) != len(after):
+        raise ValueError(f"{len(before)} paragraphs edited into {len(after)}")
+    return {b: a for b, a in zip(before, after) if a != b}
+
+
+def edited(passage, edits):
+    """Returns a passage of passages_of with the symbol edits of its paragraphs."""
+    return "\n\n".join(edits.get(p, p) for p in passage.split("\n\n"))
+
+
+def load_symbol_edits(sections):
+    """Returns the paragraph edits of every edited section, keyed by section id."""
+    edits = {}
+    for path in sorted(SYMBOL_EDITS.glob("*.json")):
+        for sid, text in json.loads(path.read_text()).items():
+            edits[sid] = paragraph_edits(sections[sid]["text"], text)
+    return edits
+
+
 def facts_block(points):
     return "\n".join(f"- {point}" for point in points if point)
 
@@ -126,45 +164,38 @@ def main():
         systems[(register, "standalone")] = f"{task}\n\n{rules}"
         systems[(register, "rewrite")] = f"{REWRITE_TASKS[register]}\n\n{rules}"
 
+    edits = load_symbol_edits(sections)
     samples = {"train": [], "validation": [], "test": []}
     exposures = {}
     for kind in ("train", "validation", "test"):
         for sid in split[kind]:
             section = sections[sid]
+            section_edits = edits.get(sid, {}) if kind == "train" else {}
             for k, passage in enumerate(passages_of(section["text"], MIN_STANDALONE_WORDS)):
-                points = facts.get(passage_key(passage))
-                if not points:
-                    continue
-                samples[kind].append(
-                    {
-                        "system": systems[(section["register"], "standalone")],
-                        "user": standalone_user_turn(section, points),
-                        "assistant": passage,
-                        "meta": {
-                            "kind": "standalone",
-                            "register": section["register"],
-                            "section": sid,
-                            "passage": k,
-                        },
+                key = passage_key(passage)
+                target = edited(passage, section_edits)
+                draft = destyled.get(key) if kind == "train" else None
+                if draft:
+                    sample = {
+                        "system": systems[(section["register"], "rewrite")],
+                        "user": draft["draft"],
+                        "assistant": target,
+                        "meta": {"kind": draft["kind"]},
                     }
+                elif facts.get(key):
+                    sample = {
+                        "system": systems[(section["register"], "standalone")],
+                        "user": standalone_user_turn(section, facts[key]),
+                        "assistant": target,
+                        "meta": {"kind": "standalone"},
+                    }
+                else:
+                    continue
+                sample["meta"].update(
+                    {"register": section["register"], "section": sid, "passage": k}
                 )
-            exposures[sid] = exposures.get(sid, 0) + 1
-
-    for sid, draft in sorted(destyled.items()):
-        section = sections[sid]
-        samples["train"].append(
-            {
-                "system": systems[(section["register"], "rewrite")],
-                "user": draft["draft"],
-                "assistant": section["text"],
-                "meta": {
-                    "kind": draft["kind"],
-                    "register": section["register"],
-                    "section": sid,
-                },
-            }
-        )
-        exposures[sid] = exposures.get(sid, 0) + 1
+                samples[kind].append(sample)
+                exposures[key] = exposures.get(key, 0) + 1
 
     for prompt, answer in sorted(replay.items()):
         if not answer:
