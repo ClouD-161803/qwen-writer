@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Runs the whole rating of the human bar in order: the control, the tuned
-# model, the judge, and the blind pairs. Every stage resumes where it
+# model, the judge, the rewrite test, and the blind pairs. Every stage resumes where it
 # stopped, so a re-run after an interruption is cheap. The first argument is
 # the name of the outputs of the tuned model and the second its Ollama tag,
 # "tuned" and qwen-writer:27b by default.
@@ -14,6 +14,8 @@ echo "== $name $(date)"
 ./bin/rating_run.py $name $model
 echo "== judge $(date)"
 ./bin/rating_judge.py $name
+echo "== rewrite $(date)"
+./bin/rating_rewrite.py $name $model
 echo "== pairs $(date)"
 ./bin/rating_pairs.py $model
 echo "== done $(date)"

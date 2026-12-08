@@ -265,7 +265,7 @@ def main():
         },
     }
     reports = ollama.load_json(REPORT, {})
-    reports[tuned] = report
+    reports.setdefault(tuned, {}).update(report)
     ollama.save_json(REPORT, reports)
     voice = report["voice_rate"]
     print(f"voice rate: {tuned} picked in {voice['picks']:g} of {voice['pairs']} pairs, "

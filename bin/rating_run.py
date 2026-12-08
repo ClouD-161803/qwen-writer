@@ -51,7 +51,7 @@ def control_system(task):
     )
 
 
-def chat(model, system, user):
+def chat(model, system, user, num_predict=NUM_PREDICT):
     """Returns the answer of one chat turn with thinking disabled."""
     body = json.dumps(
         {
@@ -62,7 +62,7 @@ def chat(model, system, user):
             ],
             "stream": False,
             "think": False,
-            "options": {"num_predict": NUM_PREDICT, "temperature": TEMPERATURE},
+            "options": {"num_predict": num_predict, "temperature": TEMPERATURE},
         }
     ).encode()
     for attempt in range(3):
