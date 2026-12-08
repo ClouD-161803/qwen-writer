@@ -12,8 +12,8 @@ one used in training, with thinking off.
 Two measures are stored under the key "rewrite" of the model in
 corpus/rating-report.json. The first is the number of copies, i.e. outputs
 whose word sequence matches the draft at COPY_SIMILARITY or more. The second
-is the findings of prose-lint per rule id in TIP_IDS, for the drafts and for
-the outputs. An id that prose-lint does not know yet counts as zero. The
+is the findings of prose-lint on the paper surface per rule id in TIP_IDS,
+for the drafts and for the outputs. The
 outputs are stored in corpus/rating-outputs/<name>-rewrite.json, and the run
 resumes.
 
@@ -49,10 +49,9 @@ COPY_SIMILARITY = 0.95
 TIP_IDS = (
     "thing-subject",
     "thing-possessive",
-    "symbol-start",
     "bare-symbol",
     "vague-word",
-    "heading-case",
+    "textual-cite",
 )
 
 
@@ -88,7 +87,7 @@ def tip_counts(name, passages):
             path.write_text(passage + "\n")
             paths.append(str(path))
         result = subprocess.run(
-            [PROSE_LINT, "--surface", "note", "--total", "--format", "json", *paths],
+            [PROSE_LINT, "--surface", "paper", "--total", "--format", "json", *paths],
             capture_output=True,
             text=True,
         )
