@@ -8,7 +8,8 @@ user turn has the facts of the passage in neutral wording (D11), from
 bin/extract_facts.py. In a rewrite sample a plain-prose draft or an identity
 draft of a passage is paired with his text (D8), from bin/destyle.py, and a
 passage with a draft is left out of the standalone samples, so that each
-passage is seen once per epoch. In the train split the paper targets are
+passage is seen once per epoch. A passage found in two sections, as in the
+appendix that the Dykstra preprint repeats, is used once. In the train split the paper targets are
 taken with the symbol edits of corpus/symbol-edits/, where every bare
 symbol is named in words, per rule 16 of WRITING.md. The validation and
 test splits are left as he wrote them, so that the validation losses stay
@@ -173,6 +174,8 @@ def main():
             section_edits = edits.get(sid, {}) if kind == "train" else {}
             for k, passage in enumerate(passages_of(section["text"], MIN_STANDALONE_WORDS)):
                 key = passage_key(passage)
+                if key in exposures:
+                    continue
                 target = edited(passage, section_edits)
                 draft = destyled.get(key) if kind == "train" else None
                 if draft:
