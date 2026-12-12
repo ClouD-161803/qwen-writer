@@ -8,4 +8,4 @@ I have invested a disgusting amount of time into trying to fight against this on
 
 I have failed. And I think this is a loosing battle.
 
-Instead, I have taken examples of _my_ writing, and fine tuned a small Qwen model to be good at one thing: writing.
+Instead, I have taken examples of _my_ writing, and fine tuned a small Qwen model to be good at this one job.
