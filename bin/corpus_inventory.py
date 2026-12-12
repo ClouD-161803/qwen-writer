@@ -23,7 +23,7 @@ VAULT = Path("/Users/claudiovestini/vault")
 DOTFILES = Path("/Users/claudiovestini/git/dotfiles")
 REPO = Path(__file__).resolve().parent.parent
 CORPUS = REPO / "corpus" / "inventory"
-PROSE_LINT = DOTFILES / "bin" / "prose-lint"
+PROSE_LINT = Path(__file__).resolve().parent / "prose-lint"
 
 TYCHO_PROPOSAL = Path("/Users/claudiovestini/git/tycho/report/proposal.tex")
 DYKSTRA_SECTIONS = Path(

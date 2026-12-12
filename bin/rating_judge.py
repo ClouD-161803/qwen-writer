@@ -44,7 +44,7 @@ SECTIONS = REPO / "corpus" / "sections.json"
 SPLIT = REPO / "corpus" / "split.json"
 REPORT = REPO / "corpus" / "rating-report.json"
 JUDGMENTS = REPO / "corpus" / "rating-judgments.json"
-PROSE_LINT = "/Users/claudiovestini/git/dotfiles/bin/prose-lint"
+PROSE_LINT = str(Path(__file__).resolve().parent / "prose-lint")
 
 JUDGE = "gpt-oss:120b"
 SEED = 20261206

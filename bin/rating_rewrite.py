@@ -37,7 +37,7 @@ from rating_run import chat
 REPO = Path(__file__).resolve().parent.parent
 PAPER_REPO = "/Users/claudiovestini/git/pinn/orf570-paper"
 PAPER_BEFORE = "f82c388:paper.tex"
-PROSE_LINT = "/Users/claudiovestini/git/dotfiles/bin/prose-lint"
+PROSE_LINT = str(Path(__file__).resolve().parent / "prose-lint")
 TASKS = REPO / "corpus" / "rewrite-tasks.json"
 OUTPUTS = REPO / "corpus" / "rating-outputs"
 REPORT = REPO / "corpus" / "rating-report.json"

@@ -18,7 +18,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 PASSAGES = REPO / "corpus" / "passages"
 DIFF = REPO / "corpus" / "normalization.diff"
-PROSE_LINT = Path("/Users/claudiovestini/git/dotfiles/bin/prose-lint")
+PROSE_LINT = Path(__file__).resolve().parent / "prose-lint"
 
 # Word choices and irregular maps, listed one by one per the grill record
 EXPLICIT = {
