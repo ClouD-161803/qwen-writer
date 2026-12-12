@@ -1,11 +1,11 @@
 ---
 name: writing
-description: 'Use before writing or editing a vault note, a Markdown document, a code comment, a Doxygen block or a docstring, a commit message, a Jira body, a brief, or an instruction file. Use it as well before writing any math, and when briefing a subagent that will write such text. Use it also on "write a note", "add a comment", "document this", "write the docstring", "rewrite this in my style", "does this sound like me", and "fix the wording".'
+description: 'Use before writing or editing any text that is meant to be read by humans: vault notes, Markdown documents, code docstrings, commit messages, Jira/GitHub bodies. Also use for long in-chat explainers, including math derivations, and for message and email drafts.'
 ---
 
 # Writing
 
-These are Claudio's rules for writing. The core rules below apply everywhere and are cited in the cards as "core rule N". Read only the reference card for the surface you are writing.
+These are Claudio's rules for writing. The core rules below apply everywhere and are cited in the reference cards below as "core rule N". Read only the reference card for the surface you are writing to.
 
 ## Core rules
 
