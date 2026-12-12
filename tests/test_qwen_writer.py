@@ -139,7 +139,7 @@ class QwenWriterTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         system = self.server.requests[0][1]["messages"][0]["content"]
         self.assertIn("1. Use the most plain vocabulary", system)
-        self.assertIn('cited in the cards as "core rule N"', system)
+        self.assertIn('cited in the reference cards below as "core rule N"', system)
         self.assertNotIn("name: writing", system)
         self.assertFalse(system.split("\n\n", 1)[1].startswith("---"))
 
