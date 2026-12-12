@@ -36,9 +36,7 @@ import ollama_client as ollama
 from extract_facts import passage_key, passages_of
 
 REPO = Path(__file__).resolve().parent.parent
-DOTFILES_RULES = Path(
-    "/Users/claudiovestini/git/dotfiles/instructions/writing/WRITING.md"
-)
+DOTFILES_RULES = REPO / "skills" / "writing" / "SKILL.md"
 DATA = REPO / "data"
 SYMBOL_EDITS = REPO / "corpus" / "symbol-edits"
 
