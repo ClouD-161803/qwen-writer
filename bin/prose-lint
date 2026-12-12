@@ -1219,7 +1219,6 @@ NAMES_DEFAULT = os.path.join("~", ".config", "prose-lint", "names")
 
 
 def names_path(option=None):
-    """Returns the names file of the option, the variable, or the default, and None without one."""
     for given in (option, os.environ.get("PROSE_LINT_NAMES")):
         if given:
             if not os.path.isfile(given):
@@ -1230,7 +1229,6 @@ def names_path(option=None):
 
 
 def read_names(path):
-    """Returns the regexes of each kind in a names file."""
     names = {k: [] for k in NAME_KINDS}
     if path is None:
         return names
@@ -1252,7 +1250,6 @@ def read_names(path):
 
 
 def configure(names):
-    """Compiles the patterns that take private names, from a dict of regexes per kind."""
     global OLD_NAME, PERSON, TICKET_SUBJECT, THING_POSSESSIVE
     alt = lambda kind: "".join(r + "|" for r in names.get(kind, ()))
     old = "|".join(names.get("old-name", ()))
