@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_MODEL = "qwen-writer:27b"
+DEFAULT_HOST = "http://127.0.0.1:11434"
+DEFAULT_RULES = Path(os.path.realpath(__file__)).parent.parent / "skills" / "writing" / "SKILL.md"
+DEFAULT_NUM_PREDICT = 1200
+DEFAULT_TEMPERATURE = 0.3
+
+REGISTER_TASKS = {
+    "notes": "You write notes in Claudio's Obsidian vault, in his voice.",
+    "docs": "You write Markdown documentation and descriptions with Claudio, in his voice.",
+    "ui": "You write public-facing UI copy and short descriptions for Claudio's websites and tools, in his voice.",
+    "instructions": "You write the instruction files of Claudio's agent setup, in his voice.",
+    "papers": "You write LaTeX papers with Claudio, in his voice.",
+}
+
+REWRITE_TASKS = {
+    "notes": (
+        "You rewrite drafts of vault notes into Claudio's voice. "
+        "Keep every fact, name, number, and symbol of the draft, and change only the wording and the structure."
+    ),
+    "docs": (
+        "You rewrite drafts of Markdown documentation and descriptions into Claudio's voice. "
+        "Keep every fact, name, number, and symbol of the draft, and change only the wording and the structure."
+    ),
+    "ui": (
+        "You rewrite drafts of public-facing UI copy into Claudio's voice. "
+        "Keep every fact, name, number, and symbol of the draft, and change only the wording and the structure."
+    ),
+    "instructions": (
+        "You rewrite drafts of instruction file sections into Claudio's voice. "
+        "Keep every rule of the draft, and change only the wording and the structure."
+    ),
+    "papers": (
+        "You rewrite drafts of LaTeX paper sections into Claudio's voice. "
+        "Keep every fact, name, number, and symbol of the draft, and change only the wording and the structure."
+    ),
+}
+
+DRAFT_LEAD = {
+    "notes": 'Draft the vault note "{title}". Cover these points:',
+    "docs": 'Draft the documentation section "{title}". Cover these points:',
+    "ui": 'Draft the UI copy for "{title}". Cover these points:',
+    "instructions": 'Draft the "{title}" section of my agent instructions. Cover these points:',
+    "papers": 'Draft the "{title}" section. Cover these points:',
+}
+
+
+def load_rules(path):
+    text = Path(path).read_text(encoding="utf-8")
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            text = text[end + 5:]
+    return text.strip()
+
+
+def normalize_host(host):
+    host = (host or DEFAULT_HOST).strip().rstrip("/")
+    if not host.startswith(("http://", "https://")):
+        host = "http://" + host
+    return host
+
+
+def build_system(register, mode, rules_path):
+    header = REWRITE_TASKS[register] if mode == "rewrite" else REGISTER_TASKS[register]
+    return f"{header}\n\n{load_rules(rules_path)}"
+
+
+def build_user(text, register, mode, title=None, budget=None, raw=False):
+    body = text.strip()
+    if raw or mode == "rewrite":
+        return body
+    parts = []
+    if title:
+        parts.append(DRAFT_LEAD[register].format(title=title.strip()))
+    else:
+        parts.append("Draft this passage from the facts below. Cover these points:")
+    if budget:
+        parts.append(f"Keep the passage to about {budget} words.")
+    parts.append(body)
+    return "\n".join(parts)
+
+
+def check_model(host, model, timeout=5):
+    url = f"{normalize_host(host)}/api/tags"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return False, f"ollama unreachable at {host}: {exc}"
+    names = {m.get("name", "") for m in data.get("models", [])}
+    if model in names or (":" not in model and f"{model}:latest" in names):
+        return True, f"ok: {model}"
+    return False, f"model {model!r} not found in ollama (installed: {sorted(names)})"
+
+
+def chat(host, model, system, user, num_predict=DEFAULT_NUM_PREDICT, temperature=DEFAULT_TEMPERATURE, timeout=300):
+    url = f"{normalize_host(host)}/api/chat"
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "stream": False,
+        "think": False,
+        "options": {
+            "num_predict": num_predict,
+            "temperature": temperature,
+        },
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return (data.get("message") or {}).get("content", "").strip()
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        description="Draft or rewrite prose in Claudio's voice with local Ollama qwen-writer:27b."
+    )
+    p.add_argument("--register", choices=sorted(REGISTER_TASKS), default="notes",
+                   help="Writing register (default: notes).")
+    p.add_argument("--mode", choices=("draft", "rewrite"), default="draft",
+                   help="draft from fact bullets (default, recommended) or rewrite an existing draft.")
+    p.add_argument("--title", help="Title or heading for draft mode.")
+    p.add_argument("--budget", type=int, help="Approximate word budget for draft mode.")
+    p.add_argument("--raw", action="store_true", help="Send the brief as the user prompt verbatim.")
+    p.add_argument("--brief", help="Read the brief or draft from a file instead of stdin.")
+    p.add_argument("--model", default=os.environ.get("QWEN_WRITER_MODEL", DEFAULT_MODEL),
+                   help=f"Ollama model tag (default: {DEFAULT_MODEL}).")
+    p.add_argument("--host", default=os.environ.get("OLLAMA_HOST", DEFAULT_HOST),
+                   help=f"Ollama base URL (default: {DEFAULT_HOST}).")
+    p.add_argument("--rules", default=str(DEFAULT_RULES),
+                   help="Path to the writing rules (default: skills/writing/SKILL.md).")
+    p.add_argument("--max-tokens", type=int, default=DEFAULT_NUM_PREDICT,
+                   help=f"Maximum tokens to generate (default: {DEFAULT_NUM_PREDICT}).")
+    p.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE,
+                   help=f"Sampling temperature (default: {DEFAULT_TEMPERATURE}).")
+    p.add_argument("--timeout", type=int, default=300,
+                   help="HTTP timeout in seconds (default: 300).")
+    p.add_argument("--check", action="store_true",
+                   help="Check that Ollama is reachable and the model is installed.")
+    p.add_argument("text", nargs="*", help="Inline brief text (otherwise reads --brief or stdin).")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.check:
+        ok, msg = check_model(args.host, args.model)
+        stream = sys.stdout if ok else sys.stderr
+        print(msg, file=stream)
+        return 0 if ok else 2
+
+    if args.brief:
+        text = Path(args.brief).read_text(encoding="utf-8")
+    elif args.text:
+        text = " ".join(args.text)
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        print("qwen-writer: pass a brief on stdin, with --brief FILE, or as arguments", file=sys.stderr)
+        return 2
+
+    if not text.strip():
+        print("qwen-writer: empty brief", file=sys.stderr)
+        return 2
+
+    try:
+        system = build_system(args.register, args.mode, args.rules)
+        user = build_user(text, args.register, args.mode, title=args.title, budget=args.budget, raw=args.raw)
+        output = chat(
+            args.host,
+            args.model,
+            system,
+            user,
+            num_predict=args.max_tokens,
+            temperature=args.temperature,
+            timeout=args.timeout,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        print(f"qwen-writer: failed to query ollama at {args.host}: {exc}", file=sys.stderr)
+        return 2
+
+    if not output:
+        print("qwen-writer: empty response from model", file=sys.stderr)
+        return 2
+
+    print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
