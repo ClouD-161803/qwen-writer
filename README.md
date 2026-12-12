@@ -1,5 +1,11 @@
 # qwen-writer
 
-I am fine-tuning Qwen3.8-27B on my own writing, so that its output reads like mine. The base model is Apache 2.0, so the adapter and the merged weights can be published. They go to Hugging Face, together with the Ollama Modelfile of the served model `qwen-writer:27b`.
+Good models suck at writing.
 
-In this repository are the curation scripts for the training corpus, the LoRA training configuration for Princeton's Della cluster, and the blind-judge evaluation harness. The corpus is my own writing. It stays private, and only curation code and aggregate statistics are published.
+I conjecture this is due to the amount of fine-tuning that gets hammered into their weights to make them good at code.
+
+I have invested a disgusting amount of time into trying to fight against this on the frontier models I use in my day to day work.
+
+I have failed. And I think this is a loosing battle.
+
+Instead, I have taken examples of _my_ writing, and fine tuned a small Qwen model to be good at one thing: writing.
