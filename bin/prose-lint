@@ -1,0 +1,2257 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import statistics
+import sys
+
+USAGE = """Check prose against the mechanical rules of skills/writing/SKILL.md.
+
+Usage: prose-lint [options] [PATH ...]
+
+Each PATH is a file or a directory, which is searched for files of a known kind, and "-" reads
+standard input, as does an empty PATH list when input is piped in. Each finding prints as
+
+  file:line: severity: rule N (id) "offending text": what to write instead
+
+where N is the number of the rule in skills/writing/SKILL.md, or "papers card" in place of
+"rule N" for a rule of skills/writing/references/papers.md. Code blocks, inline code,
+math, URLs, and quotations are exempt.
+The exit status is 0 without errors, 1 with at least one error, and 2 on a usage error.
+
+Options:
+  --surface S       chat, note, paper, comment, commit, or instruction. Without it, the surface of
+                    each file follows from its name (source files are comment, tiers and skills
+                    are instruction, LaTeX is paper, other Markdown is note), and standard input
+                    is chat. A paper is checked as a note, and its headings against the papers card.
+  --diff            read unified diffs (git diff, git log -p) and check only the added lines.
+  --total           print one row of measurements over all the input, not findings (with
+                    --format json, the row is added to the findings).
+  --format F        text (the default), tsv, or json.
+  --disable IDS     skip the rules with these comma-separated ids, e.g. british in a venue
+                    that keeps British spelling.
+  --rules           list the rules and exit.
+  --names FILE      read private names from FILE, else from $PROSE_LINT_NAMES, else from
+                    ~/.config/prose-lint/names when it exists. Each line is "KIND REGEX", with
+                    blank lines and lines starting with # ignored, and KIND is one of
+                      old-name  a retired name, each match of which is an error
+                      person    a name that counts as a person, who may act in a sentence
+                      ticket    a ticket id, which counts as a thing
+                      thing     a project name, which counts as a thing
+
+Measuring the comments of a source tree takes one command, e.g.
+  prose-lint --surface comment --total --format tsv src/
+and measuring the comment lines added over a period takes a git log piped in, e.g.
+  git -C REPO log -p --since 2026-09-01 -- '*.cpp' '*.hpp' '*.h' | prose-lint --diff --total -
+
+Standard library only, so the system python3 (3.9) runs it.
+"""
+
+PH = "\u2400"
+
+PAPERS = "papers card"
+
+RULES = [
+    ("semicolon", 10, "never a semicolon",
+     "join the clauses with a full stop or a conjunction"),
+    ("em-dash", 11, "Replace em dashes",
+     "use a comma, colon, parentheses, or full stop"),
+    ("dash-dodge", 11, "spaced en dashes",
+     "a spaced en dash, a spaced hyphen, or \"--\" is an em dash in disguise"),
+    ("sentence-length", 9, "Exceed 40",
+     "split the sentence, one claim each"),
+    ("arrow", 9, "arrows",
+     "write the relation as a sentence"),
+    ("plus", 9, "\"+\"",
+     "write the relation as a sentence, with \"and\" or \"with\""),
+    ("absence", 12, "negated verb",
+     "express absence with a negated verb (\"it does not provide\", \"do not write\")"),
+    ("intensifier", 12, "intensifiers",
+     "delete the word and make the statement itself precise"),
+    ("so-density", 10, "keep \"X, so Y\" rare",
+     "vary the connective (thus, therefore, hence, since, meaning that) or use a full stop"),
+    ("eg-ie", 10, "\"e.g.\" and \"i.e.\"",
+     "write e.g. and i.e. with both dots and without a comma after"),
+    ("eg-ie-rate", 10, "\"e.g.\" and \"i.e.\"",
+     "use e.g. before concrete cases and i.e. to restate a loose phrase exactly"),
+    ("that-pointer", 6, "rather than \"that X\"",
+     "point back with \"this X\", \"the same X\", \"the above\", or the name again"),
+    ("bold-lead-in", 15, "bold label",
+     "do not open a paragraph or list item with a bold label"),
+    ("bold-chat", 15, "bold only for warnings",
+     "in chat, keep bold for a warning"),
+    ("british", 17, "American spelling",
+     "use the American spelling"),
+    ("non-hyphen", 17, "closed \"non\"",
+     "close \"non\" up (nonzero), with a hyphen only before a capital (non-Keplerian) or a keyword in "
+     "code font (non-`const`)"),
+    ("hard-wrap", 17, "one paragraph per line",
+     "write the paragraph on one line, since the renderer wraps it"),
+    ("commit-article", 5, "Commit subjects do not take an article",
+     "drop the article after the verb of a commit subject"),
+    ("thing-subject", 4, "be the subject only of",
+     "write the person who acted (\"I listed\"), \"is\" or \"becomes\", or a passive without a thing "
+     "after \"by\" (\"is listed in\"), while code may still return, throw, or write"),
+    ("thing-possessive", 4, "Apply this to possessives",
+     "write \"the X of Y\" (\"the branch of ABC-573\") rather than the possessive of a thing"),
+    ("own-habit", 13, "repeated as a habit",
+     "drop \"own\", or write the relation (inherits from, is defined in, is set by)"),
+    ("display-colon", 16, "without a colon",
+     "lead into a display with a verb and without a colon"),
+    ("bare-symbol", 16, "in words before its symbol",
+     "name the object in words before its symbol (\"since the residual $r$ is zero\", "
+     "\"the pressure $p$ decreases\")"),
+    ("banned-verb", 4, "easy to miss",
+     "write \"X contains Y\", \"X has Y\", or \"Y is in X\" for \"X holds Y\", and \"display\" for \"draw\""),
+    ("old-name", 13, "one name per thing",
+     "write the current name of the thing, as given in the names file"),
+    ("vague-word", 13, "metaphorical words",
+     "write the term the field defines, and a gap as \"the gap between X and Y\""),
+    ("textual-cite", PAPERS, "Report other authors' work",
+     "make the authors act (\"Wang et al. (2021) proposed\") or cite the thing in parentheses "
+     "(\"a multiscale network (Wang et al., 2021)\"), not \"the X of\" or \"after\" a citation"),
+    ("heading-case", PAPERS, "at most four words",
+     "keep a section title to at most four words, with only the first word capitalized "
+     "(\"Problem formulation\")"),
+]
+RULE = {r[0]: r for r in RULES}
+
+
+def rule_label(rid):
+    n = RULE[rid][1]
+    return n if isinstance(n, str) else "rule %d" % n
+
+
+def rule_order(rid):
+    n = RULE[rid][1]
+    return n if isinstance(n, int) else 99
+
+
+SURFACES = ("chat", "note", "paper", "comment", "commit", "instruction")
+NOTE_LIKE = {"note", "paper"}
+STRICT_LENGTH = {"chat", "comment", "commit", "instruction"}
+LONG_SENTENCE = 40
+SO_LIMIT_PER_1000 = 2.0
+SO_MIN_COUNT = 3
+EGIE_MIN_PHRASES = 2
+LONG_COMMENT_COLUMNS = 100
+LONG_SUBJECT = 72
+
+SOURCE_C = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ipp", ".tpp", ".inl", ".cu",
+            ".cuh", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".java", ".swift", ".rs", ".go", ".kt", ".cs"}
+SOURCE_HASH = {".py", ".pyi", ".sh", ".zsh", ".bash", ".fish", ".rb", ".pl", ".yaml", ".yml",
+               ".toml", ".cmake", ".r"}
+MARKDOWN = {".md", ".markdown", ".mdx"}
+TEX = {".tex"}
+INSTRUCTION_NAMES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", "ARCHITECTURE.md"}
+INSTRUCTION_DIRS = ("/instructions/", "/skills/", "/claude/agents/", "/.claude/agents/")
+SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".obsidian",
+             ".trash", "site-packages", "_deps", "third_party", "external"}
+
+
+class Unit:
+    def __init__(self, kind, pieces, lines):
+        self.kind = kind
+        self.pieces = pieces
+        self.lines = lines
+        self.text = " ".join(p[2] for p in pieces)
+        self.starts = []
+        pos = 0
+        for p in pieces:
+            self.starts.append(pos)
+            pos += len(p[2]) + 1
+
+    def locate(self, offset):
+        i = 0
+        for j, s in enumerate(self.starts):
+            if s <= offset:
+                i = j
+        line, col, text = self.pieces[i]
+        return line, col + min(offset - self.starts[i], len(text))
+
+
+def mask(text, pattern, keep_edges=False, fill=PH):
+    def sub(m):
+        s = m.group(0)
+        if keep_edges and len(s) > 2:
+            return s[0] + fill * (len(s) - 2) + s[-1]
+        return fill * len(s)
+    return pattern.sub(sub, text)
+
+
+def blank(text, pattern):
+    return pattern.sub(lambda m: " " * len(m.group(0)), text)
+
+
+QUOTES = [re.compile(r'"[^"\n]{1,300}?"'), re.compile("\u201c[^\u201d\n]{1,300}?\u201d"),
+          re.compile(r"(?<![\w'])'[^'\n]{1,120}?'(?![\w'])"), re.compile("\u2018[^\u2019\n]{1,120}?\u2019"),
+          re.compile(r"``[^`'\n]{1,300}?''")]
+
+
+def mask_quotes(text):
+    def sub(m):
+        s = m.group(0)
+        inner = re.sub(r"[^\s.?!]", "q", s[1:-1])
+        return s[0] + inner + s[-1]
+    for q in QUOTES:
+        text = q.sub(sub, text)
+    return text
+
+
+MD_CODE = re.compile(r"(`+)[^`\n].*?\1")
+MD_DISPLAY_INLINE = re.compile(r"\$\$.+?\$\$")
+MD_MATH = re.compile(r"(?<![\\$\w])\$(?![\s$])(?:\\.|[^$\\\n])*?(?<![\s\\])\$(?![\w$])")
+TEX_PAREN_MATH = re.compile(r"\\\(.+?\\\)|\\\[.+?\\\]")
+URL = re.compile(r"<?(?:https?|file|ftp)://[^\s>)\]]*[^\s>)\];,.]>?|\b(?:www\.)[^\s)\]]*[^\s)\];,.]")
+MD_EMBED = re.compile(r"!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)")
+MD_LINK = re.compile(r"(?<!!)\[([^\]\n]*)\]\(([^)\n]*)\)")
+MD_LINK_URL = re.compile(r"(?<=\])\([^)\s]*(?:\s+\"[^\"]*\")?\)")
+WIKI = re.compile(r"\[\[([^\]|]*\|)?([^\]]*)\]\]")
+HTML = re.compile(r"<!--.*?-->|</?[A-Za-z][^>\n]*>")
+FOOTNOTE = re.compile(r"\[\^[^\]]+\]")
+PATHLIKE = re.compile(r"(?<![\w])(?:~|\.{1,2})?/[\w.@~+-]+(?:/[\w.@~+-]*)+")
+
+
+def mask_markdown_inline(s):
+    s = mask(s, MD_CODE)
+    s = mask(s, MD_DISPLAY_INLINE)
+    s = mask(s, MD_MATH)
+    s = mask(s, TEX_PAREN_MATH)
+    s = mask(s, MD_EMBED)
+    s = MD_LINK.sub(lambda m: " " + m.group(1) + " " + PH * (len(m.group(2)) + 2), s)
+    s = mask(s, URL)
+    s = WIKI.sub(lambda m: " " * (2 + len(m.group(1) or "")) + m.group(2).replace("\u2014", " ") + "  ", s)
+    s = blank(s, HTML)
+    s = blank(s, FOOTNOTE)
+    s = mask(s, PATHLIKE)
+    return s
+
+
+LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\]\s+)?")
+HEADING = re.compile(r"^(\s*#{1,6}\s+)")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+QUOTE_PREFIX = re.compile(r"^(\s*>\s?)+")
+CALLOUT = re.compile(r"^\s*>\s*\[!([^\]]+)\][-+]?\s*")
+
+
+def markdown_units(lines, surface, first=1):
+    units, displays = [], []
+    numbered = {first + i: l for i, l in enumerate(lines)}
+    para = []
+    para_kind = "para"
+    in_fence = None
+    in_display = False
+    in_comment = False
+    callout = False
+    i = 0
+    n = len(lines)
+
+    def flush():
+        nonlocal para, para_kind
+        if para:
+            units.append(Unit(para_kind, para, numbered))
+        para = []
+        para_kind = "para"
+
+    if n and lines[0].strip() == "---":
+        j = 1
+        while j < n and lines[j].strip() not in ("---", "..."):
+            j += 1
+        if j < n:
+            if surface == "instruction":
+                k = 1
+                while k < j:
+                    m = re.match(r"^description:\s*(.*)$", lines[k])
+                    if m:
+                        pieces = []
+                        val = m.group(1)
+                        if val.strip() in (">", "|", ">-", "|-", ""):
+                            k += 1
+                            while k < j and (lines[k].startswith(" ") or not lines[k].strip()):
+                                if lines[k].strip():
+                                    col = len(lines[k]) - len(lines[k].lstrip())
+                                    pieces.append((first + k, col, mask_markdown_inline(lines[k][col:])))
+                                k += 1
+                        else:
+                            col = m.start(1)
+                            v = val.strip()
+                            if v[:1] in "\"'" and v[-1:] == v[:1]:
+                                col += 1
+                                v = v[1:-1]
+                            pieces.append((first + k, col, mask_markdown_inline(v)))
+                            k += 1
+                        if pieces:
+                            units.append(Unit("desc", pieces, numbered))
+                        continue
+                    k += 1
+            i = j + 1
+
+    while i < n:
+        raw = lines[i]
+        ln = first + i
+        stripped = raw.strip()
+        if in_fence:
+            m = FENCE.match(raw)
+            if m and m.group(1)[0] == in_fence[0] and len(m.group(1)) >= len(in_fence) \
+                    and not raw.strip()[len(m.group(1)):].strip():
+                in_fence = None
+            i += 1
+            continue
+        if in_comment:
+            if "-->" in raw:
+                in_comment = False
+            i += 1
+            continue
+        if in_display:
+            if "$$" in raw or "\\]" in raw:
+                in_display = False
+            i += 1
+            continue
+        m = FENCE.match(raw)
+        if m:
+            flush()
+            in_fence = m.group(1)
+            i += 1
+            continue
+        if stripped.startswith("<!--") and "-->" not in stripped:
+            flush()
+            in_comment = True
+            i += 1
+            continue
+        body = raw
+        prefix = 0
+        if stripped.startswith(">"):
+            q = QUOTE_PREFIX.match(raw)
+            depth = q.group(0).count(">")
+            c = CALLOUT.match(raw)
+            if c:
+                flush()
+                callout = True
+                kind = c.group(1).split("|")[0].strip().lower()
+                title = raw[c.end():]
+                if kind != "robot" and title.strip():
+                    units.append(Unit("heading", [(ln, c.end(), mask_markdown_inline(title))], numbered))
+                i += 1
+                continue
+            if not callout or depth > 1:
+                flush()
+                i += 1
+                continue
+            prefix = q.end()
+            body = raw[prefix:]
+            stripped = body.strip()
+        else:
+            callout = False
+        if not stripped:
+            flush()
+            i += 1
+            continue
+        if stripped.startswith("$$"):
+            flush()
+            displays.append(ln)
+            if not (stripped.count("$$") >= 2):
+                in_display = True
+            i += 1
+            continue
+        if stripped.startswith("\\["):
+            flush()
+            displays.append(ln)
+            if "\\]" not in stripped:
+                in_display = True
+            i += 1
+            continue
+        if stripped in ("---", "***", "___") or re.match(r"^(\s*[-*_]\s*){3,}$", stripped):
+            flush()
+            i += 1
+            continue
+        h = HEADING.match(body)
+        if h:
+            flush()
+            units.append(Unit("heading", [(ln, prefix + h.end(), mask_markdown_inline(body[h.end():]))], numbered))
+            i += 1
+            continue
+        if stripped.startswith("|"):
+            flush()
+            if TABLE_SEP.match(stripped):
+                i += 1
+                continue
+            masked = mask_markdown_inline(body)
+            pos = 0
+            cells = []
+            for k, ch in enumerate(masked):
+                if ch == "|" and (k == 0 or masked[k - 1] != "\\"):
+                    cells.append(k)
+            for a, b in zip(cells, cells[1:]):
+                cell = masked[a + 1:b]
+                if cell.strip():
+                    lead = len(cell) - len(cell.lstrip())
+                    units.append(Unit("cell", [(ln, prefix + a + 1 + lead, cell.strip())], numbered))
+            i += 1
+            continue
+        li = LIST_ITEM.match(body)
+        if li:
+            flush()
+            para_kind = "item"
+            start = li.end()
+            para = [(ln, prefix + start, mask_markdown_inline(body[start:]))]
+            i += 1
+            continue
+        if re.match(r"^\s*!\[\[|^\s*!\[", body) and mask(body, MD_EMBED).strip(PH + " ") == "":
+            flush()
+            i += 1
+            continue
+        lead = len(body) - len(body.lstrip())
+        para.append((ln, prefix + lead, mask_markdown_inline(body.strip())))
+        i += 1
+    flush()
+    if not hard_wrapped(units, numbered):
+        units = [v for u in units for v in split_lines(u)]
+    return units, displays
+
+
+def hard_wrapped(units, numbered):
+    inner = [len(numbered[p[0]].rstrip()) for u in units if u.kind in ("para", "item")
+             for p in u.pieces[:-1]]
+    if not inner:
+        return True
+    fits = sum(1 for n in inner if 40 <= n <= 110)
+    return fits >= 0.7 * len(inner) and max(inner) <= 130
+
+
+def split_lines(u):
+    if u.kind not in ("para", "item") or len(u.pieces) < 2:
+        return [u]
+    return [Unit(u.kind if k == 0 else "para", [p], u.lines) for k, p in enumerate(u.pieces)]
+
+
+TEX_SKIP_ENVS = ("equation", "align", "gather", "multline", "eqnarray", "displaymath", "math",
+                 "figure", "table", "tabular", "algorithm", "algorithmic", "tikzpicture",
+                 "verbatim", "lstlisting", "minted", "thebibliography", "flalign", "split",
+                 "subequations", "array", "cases", "pmatrix", "bmatrix")
+TEX_DISPLAY_ENVS = ("equation", "align", "gather", "multline", "eqnarray", "displaymath", "flalign")
+TEX_BEGIN = re.compile(r"\\begin\{(%s)\*?\}" % "|".join(TEX_SKIP_ENVS))
+TEX_END = re.compile(r"\\end\{(%s)\*?\}" % "|".join(TEX_SKIP_ENVS))
+TEX_COMMENT = re.compile(r"(?<!\\)%.*$")
+TEX_REFS = re.compile(r"\\(?:[cC]ite[tp]?|citeal[tp]|citeauthor|citeyear|[tT]extcite|[pP]arencite|ref|eqref|cref|Cref|autoref|pageref|url|nameref)\*?(?:\[[^\]]*\])*\{[^}]*\}")
+TEX_LABEL = re.compile(r"\\(?:label|includegraphics|input|include|bibliographystyle|bibliography|vspace|hspace)\*?(?:\[[^\]]*\])*\{[^}]*\}")
+TEX_HREF = re.compile(r"\\href\{[^}]*\}")
+TEX_CMD = re.compile(r"\\[A-Za-z]+\*?(?:\[[^\]]*\])?")
+TEX_SYM = re.compile(r"\\[;,:!> \\%&#_{}]")
+TEX_ENV_TAG = re.compile(r"\\(?:begin|end)\{[^}]*\}(?:\[[^\]]*\])?")
+TEX_SECTION = re.compile(r"^\s*\\(?:part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?(?:\[[^\]]*\])?\{")
+
+
+def mask_tex_inline(s):
+    s = mask(s, MD_DISPLAY_INLINE)
+    s = mask(s, MD_MATH)
+    s = mask(s, TEX_PAREN_MATH)
+    s = mask(s, TEX_REFS)
+    s = blank(s, TEX_LABEL)
+    s = mask(s, TEX_HREF)
+    s = mask(s, URL)
+    s = blank(s, TEX_ENV_TAG)
+    s = blank(s, TEX_SYM)
+    s = blank(s, TEX_CMD)
+    s = s.replace("{", " ").replace("}", " ").replace("~", " ")
+    return s
+
+
+def tex_units(lines, first=1):
+    units, displays = [], []
+    numbered = {first + i: l for i, l in enumerate(lines)}
+    start = 0
+    for i, l in enumerate(lines):
+        if "\\begin{document}" in l:
+            start = i + 1
+            break
+    para = []
+    para_kind = "para"
+    depth = 0
+    in_bracket = False
+
+    def flush():
+        nonlocal para, para_kind
+        if para:
+            units.append(Unit(para_kind, para, numbered))
+        para = []
+        para_kind = "para"
+
+    for i in range(start, len(lines)):
+        ln = first + i
+        raw = blank(lines[i], TEX_COMMENT)
+        if "\\end{document}" in raw:
+            break
+        if in_bracket:
+            if "\\]" in raw:
+                in_bracket = False
+            continue
+        if depth:
+            depth += len(TEX_BEGIN.findall(raw)) - len(TEX_END.findall(raw))
+            depth = max(depth, 0)
+            continue
+        b = TEX_BEGIN.search(raw)
+        if b:
+            before = raw[:b.start()]
+            if before.strip():
+                para.append((ln, 0, mask_tex_inline(before)))
+            if b.group(1) in TEX_DISPLAY_ENVS:
+                displays.append(ln)
+            flush()
+            depth = len(TEX_BEGIN.findall(raw)) - len(TEX_END.findall(raw))
+            depth = max(depth, 0)
+            continue
+        s = raw.strip()
+        if s.startswith("\\["):
+            flush()
+            displays.append(ln)
+            if "\\]" not in s:
+                in_bracket = True
+            continue
+        if not s:
+            flush()
+            continue
+        if TEX_SECTION.match(raw):
+            flush()
+            units.append(Unit("heading", [(ln, 0, mask_tex_inline(raw))], numbered))
+            continue
+        if re.match(r"^\s*\\item\b", raw):
+            flush()
+            para_kind = "item"
+        if re.match(r"^\s*\\(?:begin|end)\{(?:itemize|enumerate|description|abstract|document)\}", raw):
+            flush()
+            continue
+        if TEX_ENV_TAG.match(raw.strip()):
+            flush()
+            raw = raw.strip()[TEX_ENV_TAG.match(raw.strip()).end():]
+            if not raw.strip():
+                continue
+        para.append((ln, 0, mask_tex_inline(raw)))
+    flush()
+    return units, displays
+
+
+DOXY_ARG = re.compile(r"[@\\](?:param(?:\[[^\]]*\])?|tparam|throws?|exception|see|sa|ref|cite|"
+                      r"retval|file|ingroup|defgroup|addtogroup|class|struct|fn|var|def|namespace|"
+                      r"enum|p|c|a|e|b|em)\s+\S+")
+DOXY_CMD = re.compile(r"[@\\](?:brief|short|details|return|returns|result|note|warning|pre|post|"
+                      r"remark|remarks|attention|todo|deprecated|since|author|date|version|"
+                      r"invariant|test|bug|par|li|n|internal|overload|copydoc|private|public|"
+                      r"protected|\{|\})(?![A-Za-z])")
+DOXY_MATH = re.compile(r"\\f\$.*?\\f\$|\\f\[.*?\\f\]|\\f\{.*?\\f\}")
+RST_ROLE = re.compile(r":(?:math|func|meth|class|mod|attr|obj|data|ref|doc|py:\w+):`[^`]*`")
+RST_FIELD = re.compile(r"^\s*:(?:param|type|returns?|rtype|raises?|var|ivar|cvar|arg|key|keyword)\b[^:]*:")
+CODE_CHARS = re.compile(r"[=(){}\[\]<>]|::|->|&&|\|\|")
+COMMENT_SKIP = re.compile(r"^\s*(?:-\*-|!|noqa\b|type:|pragma\b|pylint:|fmt:|shellcheck\b|clang-format|NOLINT|"
+                          r"=+\s*$|-+\s*$|\*+\s*$|/+\s*$)")
+RST_CODE_DIRECTIVE = re.compile(r"^\.\.\s+(?:math|code-block|code|sourcecode|doctest|testcode|"
+                                r"testoutput|raw|literalinclude|plot|highlight)::")
+
+
+FUNCTION_WORD = re.compile(r"\b(?:the|a|an|is|are|was|were|be|of|to|and|or|in|on|at|for|with|this|that|"
+                           r"it|if|when|should|must|not|by|as|from)\b", re.I)
+
+
+def code_like(text):
+    t = text.strip()
+    if not t:
+        return False
+    if t[-1] in ";{}" or t.endswith(");") or t.endswith("):"):
+        words = re.findall(r"[A-Za-z]{2,}", t)
+        if CODE_CHARS.search(t) or len(words) < 3:
+            return True
+    if t.endswith(";") and not FUNCTION_WORD.search(t):
+        return True
+    if "//" in t[1:]:
+        head = t.split("//", 1)[0].strip()
+        if head and code_like(head):
+            return True
+    if re.match(r"^(?:#include|#define|#if|#endif|import |from \S+ import|def |class |return\b|"
+                r"std::|auto |const |if ?\(|for ?\(|while ?\(|>>>|\.\.\. )", t):
+        return True
+    if re.match(r"^[\w.\[\]:*&<>]+\s*[-+*/]?=\s*[^=]", t) and len(re.findall(r"[A-Za-z]{2,}", t)) < 6:
+        return True
+    symbols = sum(1 for ch in t if ch in "=(){}[]<>;*&|")
+    if symbols >= 4 and symbols >= 0.12 * len(t) and len(re.findall(r"[A-Za-z]{2,}", t)) < 8:
+        return True
+    return False
+
+
+def raw_doc(out, idx, line, start, end):
+    seg = line[start:] if end < 0 else line[start:end]
+    lead = len(seg) - len(seg.lstrip())
+    out.append((idx, start + lead, seg[lead:], "doc", True))
+
+
+def scan_c_comments(lines):
+    out = []
+    in_block = False
+    raw_delim = None
+    raw_is_doc = False
+    for idx, line in enumerate(lines):
+        i = 0
+        n = len(line)
+        code_before = False
+        if raw_delim is not None:
+            end = line.find(")" + raw_delim + '"')
+            if raw_is_doc:
+                raw_doc(out, idx, line, 0, end)
+            if end < 0:
+                continue
+            i = end + len(raw_delim) + 2
+            raw_delim = None
+            code_before = True
+        while i < n:
+            if in_block:
+                end = line.find("*/", i)
+                text_start = i
+                seg = line[i:] if end < 0 else line[i:end]
+                lead = re.match(r"^\s*\*(?!/)\s?", seg) if i == 0 or not line[:i].strip() else None
+                if lead:
+                    text_start = i + lead.end()
+                    seg = seg[lead.end():]
+                out.append((idx, text_start, seg, "block", not code_before))
+                if end < 0:
+                    i = n
+                else:
+                    in_block = False
+                    i = end + 2
+                    code_before = True
+                continue
+            c = line[i]
+            if c == '"' or c == "'":
+                if c == '"' and i > 0 and line[i - 1] == "R":
+                    m = re.match(r'R"([^(\s]{0,16})\(', line[i - 1:])
+                    if m:
+                        delim = m.group(1)
+                        end = line.find(")" + delim + '"', i)
+                        if "doc" in delim.lower():
+                            raw_doc(out, idx, line, i - 1 + m.end(), end)
+                        if end < 0:
+                            raw_delim = delim
+                            raw_is_doc = "doc" in delim.lower()
+                            i = n
+                            break
+                        i = end + len(delim) + 2
+                        code_before = True
+                        continue
+                j = i + 1
+                while j < n and line[j] != c:
+                    j += 2 if line[j] == "\\" else 1
+                i = j + 1
+                code_before = True
+                continue
+            if line.startswith("//", i):
+                k = i + 2
+                while k < n and line[k] in "/!<":
+                    k += 1
+                if k < n and line[k] == " ":
+                    k += 1
+                out.append((idx, k, line[k:], "line", not code_before))
+                break
+            if line.startswith("/*", i):
+                k = i + 2
+                while k < n and line[k] in "*!<":
+                    k += 1
+                if k < n and line[k] == " ":
+                    k += 1
+                in_block = True
+                whole = not code_before
+                end = line.find("*/", k)
+                seg = line[k:] if end < 0 else line[k:end]
+                out.append((idx, k, seg, "block", whole))
+                if end < 0:
+                    i = n
+                else:
+                    in_block = False
+                    i = end + 2
+                    code_before = True
+                continue
+            if not c.isspace():
+                code_before = True
+            i += 1
+    return out
+
+
+def scan_hash_comments(lines, python):
+    out = []
+    in_doc = None
+    in_str = None
+    for idx, line in enumerate(lines):
+        if idx == 0 and line.startswith("#!"):
+            continue
+        i = 0
+        n = len(line)
+        code_before = False
+        if in_doc or in_str:
+            q = in_doc or in_str
+            end = line.find(q)
+            if in_doc:
+                seg = line[:end] if end >= 0 else line
+                lead = len(seg) - len(seg.lstrip())
+                out.append((idx, lead, seg[lead:], "doc", True))
+            if end < 0:
+                continue
+            in_doc = in_str = None
+            i = end + 3
+            code_before = True
+        while i < n:
+            c = line[i]
+            if python and line.startswith(('"""', "'''"), i):
+                q = line[i:i + 3]
+                end = line.find(q, i + 3)
+                statement = not line[:i].strip() or re.match(r"^\s*[rRbBuU]{0,2}$", line[:i])
+                if statement and not code_before:
+                    seg = line[i + 3:] if end < 0 else line[i + 3:end]
+                    out.append((idx, i + 3, seg, "doc", True))
+                    if end < 0:
+                        in_doc = q
+                        break
+                elif end < 0:
+                    in_str = q
+                    break
+                i = (end + 3) if end >= 0 else n
+                code_before = True
+                continue
+            if c in "\"'":
+                j = i + 1
+                while j < n and line[j] != c:
+                    j += 2 if line[j] == "\\" else 1
+                i = j + 1
+                code_before = True
+                continue
+            if c == "#" and (python or i == 0 or line[i - 1] in " \t;"):
+                k = i + 1
+                while k < n and line[k] == "#":
+                    k += 1
+                if k < n and line[k] == " ":
+                    k += 1
+                out.append((idx, k, line[k:], "line", not code_before))
+                break
+            if not c.isspace():
+                code_before = True
+            i += 1
+    return out
+
+
+def comment_units(lines, ext, first=1):
+    numbered = {first + i: l for i, l in enumerate(lines)}
+    if ext in SOURCE_C:
+        found = scan_c_comments(lines)
+    else:
+        found = scan_hash_comments(lines, ext in (".py", ".pyi"))
+    units = []
+    meta = {"comment_lines": 0, "long_lines": 0, "lines": set()}
+    para = []
+    last_idx = None
+    last_kind = None
+    in_code = False
+    in_formula = False
+    rst_indent = None
+
+    def flush():
+        nonlocal para
+        if para:
+            units.append(Unit("para", para, numbered))
+        para = []
+
+    for idx, col, text, kind, whole in found:
+        t = text.rstrip()
+        st = t.strip()
+        if kind == "doc":
+            if rst_indent is not None:
+                if not st or col > rst_indent:
+                    continue
+                rst_indent = None
+            if RST_CODE_DIRECTIVE.match(st) or st.endswith("::"):
+                flush()
+                rst_indent = col
+                if st.startswith(".."):
+                    continue
+                t = t[:-1]
+                st = st[:-1]
+        if re.match(r"^[@\\](?:code|verbatim|dot|startuml)\b", st):
+            flush()
+            in_code = True
+            continue
+        if re.match(r"^[@\\](?:endcode|endverbatim|enddot|enduml)\b", st):
+            in_code = False
+            continue
+        if st.startswith("```") or st.startswith("~~~"):
+            flush()
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        if in_formula:
+            if "\\f]" in t or "\\f}" in t:
+                in_formula = False
+            continue
+        if re.search(r"\\f[\[{](?!.*\\f[\]}])", t):
+            flush()
+            in_formula = True
+            t = re.sub(r"\\f[\[{].*$", "", t)
+            st = t.strip()
+        if kind == "doc" and (st.startswith(">>>") or st.startswith("... ") or st.startswith("..")):
+            flush()
+            continue
+        contiguous = last_idx is not None and idx == last_idx + 1 and whole and kind == last_kind
+        last_idx, last_kind = idx, kind
+        if not st or COMMENT_SKIP.match(st) or code_like(st):
+            flush()
+            continue
+        li = LIST_ITEM.match(t)
+        if li:
+            flush()
+            col += li.end()
+            t = t[li.end():]
+        if not whole or not contiguous or re.match(r"^[@\\](?:brief|param|tparam|return|returns|throws?|note|warning|pre|post|details|see)\b", st) \
+                or RST_FIELD.match(st):
+            flush()
+        s = t
+        s = mask(s, DOXY_MATH)
+        s = mask(s, RST_ROLE)
+        s = blank(s, RST_FIELD)
+        s = mask(s, MD_CODE)
+        s = mask(s, MD_MATH)
+        s = mask(s, URL)
+        s = mask(s, MD_LINK_URL)
+        s = mask(s, DOXY_ARG)
+        s = blank(s, DOXY_CMD)
+        s = mask(s, PATHLIKE)
+        if not s.strip():
+            continue
+        meta["comment_lines"] += 1
+        meta["lines"].add(first + idx)
+        if len(lines[idx].rstrip().expandtabs(4)) > LONG_COMMENT_COLUMNS:
+            meta["long_lines"] += 1
+        lead = len(s) - len(s.lstrip())
+        para.append((first + idx, col + lead, s.strip()))
+        if not whole:
+            flush()
+    flush()
+    return units, meta
+
+
+TRAILER = re.compile(r"^[A-Z][\w-]+(?:-[A-Za-z]+)*: .+$")
+
+
+def commit_units(lines, first=1):
+    numbered = {first + i: l for i, l in enumerate(lines)}
+    units = []
+    body = []
+    subject = None
+    for i, l in enumerate(lines):
+        if l.startswith("#"):
+            continue
+        if subject is None:
+            if l.strip():
+                subject = i
+                lead = len(l) - len(l.lstrip())
+                units.append(Unit("subject", [(first + i, lead, mask_markdown_inline(l.strip()))], numbered))
+            continue
+        body.append(l)
+    if subject is not None:
+        rest = lines[subject + 1:]
+        cut = len(rest)
+        while cut and (not rest[cut - 1].strip() or TRAILER.match(rest[cut - 1].strip())):
+            cut -= 1
+        rest = [("" if l.startswith("#") or l.startswith("    ") else l) for l in rest[:cut]]
+        md, _ = markdown_units(rest, "commit", first + subject + 1)
+        units.extend(md)
+    return units
+
+
+ABBREVIATIONS = {"e.g", "i.e", "etc", "vs", "cf", "al", "fig", "figs", "eq", "eqs", "sec",
+                 "approx", "dr", "mr", "ms", "st", "ref", "refs", "ch", "p", "pp", "vol", "resp",
+                 "incl", "min", "max", "ca", "viz", "u.s", "ph.d", "a.k.a", "i.i.d"}
+WORD = re.compile(r"\S*[A-Za-z0-9" + PH + r"]\S*")
+
+
+def words(text):
+    return WORD.findall(text)
+
+
+def sentences(text, lowercase_starts):
+    out = []
+    start = 0
+    nxt = r"[A-Za-z0-9\"'(\[`*_$\\@" + PH + "\u201c\u2018]" if lowercase_starts else \
+        r"[A-Z0-9\"'(\[`*_$\\" + PH + "\u201c\u2018]"
+    for m in re.finditer(r"[.!?][\"')\]\u201d\u2019*_]*\s+(?=" + nxt + ")", text):
+        before = text[start:m.start() + 1]
+        tok = re.search(r"([A-Za-z.]+)\.$", before)
+        if tok and tok.group(1).lower().rstrip(".") in ABBREVIATIONS:
+            continue
+        if re.search(r"(?:^|\s)[A-Z]\.$", before):
+            continue
+        out.append((start, m.start() + 1))
+        start = m.end()
+    if text[start:].strip():
+        out.append((start, len(text)))
+    split = []
+    for a, b in out:
+        for m in re.finditer(r"\s\u00b7\s", text[a:b]):
+            split.append((a, a + m.start()))
+            a = a + m.end()
+        split.append((a, b))
+    return [(a, b) for a, b in split if text[a:b].strip()]
+
+
+SEMICOLON = re.compile(r"(?<=[A-Za-z0-9)\]\"'%*_" + PH + r"])\s*;(?=\s|$)")
+ENTITY = re.compile(r"&[#\w]+;")
+EM_DASH = re.compile("[\u2014\u2015]|(?<![-<!])---(?![->])")
+EN_SPACED = re.compile("(?<=\\S) \u2013 (?=\\S)")
+DOUBLE_HYPHEN = re.compile("(?<=[A-Za-z0-9)\"'" + PH + "]) -- (?=[A-Za-z0-9(\"'" + PH + "])")
+GIT_COMMAND = re.compile(r"\bgit\s+[a-z-]+\b[^.;:]*$")
+SPACED_HYPHEN = re.compile(r"(?<=[A-Za-z)]{2}) - (?=[A-Za-z(]{2})")
+SPACED_PLUS = re.compile(r"(?<=[A-Za-z)]{2}) \+ (?=[A-Za-z(]{2})")
+MATH_WORDS = {"inf", "nan", "exp", "log", "sin", "cos", "tan", "max", "min", "abs", "sqrt", "det"}
+SHORT_WORDS = {"a", "i", "it", "is", "as", "at", "be", "by", "do", "go", "he", "if", "in", "me", "my",
+               "no", "of", "on", "or", "so", "to", "up", "us", "we", "an", "am"}
+
+
+def plus_sign(text, m):
+    left, right = text[max(0, m.start() - 30):m.start()], text[m.end():m.end() + 30]
+    lw = (re.findall(r"\S+", left) or [""])[-1]
+    rw = (re.findall(r"\S+", right) or [""])[0]
+    for w in (lw, rw):
+        core = re.sub(r"\W", "", w)
+        if "(" in w or re.search(r"\d", w) or (len(core) <= 2 and core.lower() not in SHORT_WORDS):
+            return True
+    return bool(re.search(r"[=*/^<>|]", left.split(",")[-1] + right.split(",")[0]))
+
+
+def minus_sign(text, m):
+    left, right = text[max(0, m.start() - 30):m.start()], text[m.end():m.end() + 30]
+    lw = (re.findall(r"\S+", left) or [""])[-1]
+    rw = (re.findall(r"\S+", right) or [""])[0]
+    for w in (lw, rw):
+        core = re.sub(r"\W", "", w)
+        if "_" in w or "(" in w or core.lower() in MATH_WORDS \
+                or (len(core) <= 2 and core.lower() not in SHORT_WORDS):
+            return True
+    return bool(re.search(r"[=*/^+<>|]", left.split(",")[-1] + right.split(",")[0]))
+ARROW = re.compile("(?<![<\\-=])(?:->|=>|[\u2190\u2192\u2194\u21d0\u21d2\u21d4\u27f5\u27f6\u27f7\u27f8\u27f9])(?![>\\-=])")
+MATH_SIGNS = re.compile("[=<>\u2264\u2265\u00b1\u2212\u0370-\u03ff]")
+
+
+MENU_WORD = re.compile(r"\b(?:[Ss]ettings|[Pp]references|[Mm]enu|Appearance|Options)\b")
+
+
+def menu_path(text, m):
+    start = max([text.rfind(c, 0, m.start()) for c in ".;!?(["] + [-1]) + 1
+    ends = [i for i in (text.find(c, m.end()) for c in ".;!?)]") if i >= 0]
+    if not MENU_WORD.search(text[start:min(ends) if ends else len(text)]):
+        return False
+    if not text[m.end():].lstrip(" *`_")[:1].isupper():
+        return False
+    prev = None
+    for a in ARROW.finditer(text, start, m.start()):
+        prev = a
+    seg = text[prev.end() if prev else start:m.start()].strip(" *`_")
+    return bool(seg) and (seg.split()[-1][:1].isupper() or (prev is not None and seg[:1].isupper()))
+
+
+def arrow_exempt(text, m, kind):
+    if m.group(0) == "->" and re.match(r"\w->\w", text[max(0, m.start() - 1):m.end() + 1]):
+        return True
+    before, after = text[:m.start()].rstrip(), text[m.end():].lstrip()
+    if before[-1:] in ("(", ",") and after[:1] in (")", ","):
+        return True
+    lhs, rhs = re.search(r"(?:^|\s)(\w{1,2})$", before), re.match(r"(\w{1,2})(?:\W|$)", after)
+    if after[:1] == "-" or (before[-1:] == ")" and after[:1] == "(") or \
+            (lhs and rhs and re.search(r"[a-z0-9]", lhs.group(1) + rhs.group(1))):
+        return True
+    if kind == "cell":
+        return True
+    if menu_path(text, m):
+        return True
+    clause = re.split(r"[,;]", before)[-1] + " " + re.split(r"[,;]", after)[0]
+    return bool(MATH_SIGNS.search(ARROW.sub(" ", clause)))
+INTENSIFIER = re.compile(r"\b(?:exactly|precisely|crucially)\b", re.I)
+EXACT_MATH = {"solvable", "solved", "integrable", "integrated", "conserved", "preserved", "symplectic",
+              "planar", "periodic", "orthogonal", "symmetric", "antisymmetric", "unitary", "singular",
+              "diagonal", "identical", "when", "where", "unchanged", "holds", "hold", "agree", "agrees",
+              "equal", "equals",
+              "invariant", "zero", "satisfied", "linear"}
+SO = re.compile(r",\s+so\b(?!\s+(?:that|far|long|much|many|called)\b)(?!-)")
+EG_FORM = re.compile(r"\b(?:e\.g\.|i\.e\.),|\b[eE]\.g(?![.\w])|\b[iI]\.e(?![.\w])|(?<![.\w])(?:eg|ie)(?=[,:\s])(?!\s*\))")
+EG = re.compile(r"\be\.g\.", re.I)
+EXAMPLE_PHRASE = re.compile(r"\b(?:such as|for example|for instance)\b", re.I)
+IE = re.compile(r"\bi\.e\.", re.I)
+NON_HYPHEN = re.compile(r"\b[Nn]on-(?=[a-z])(?![a-z]+-[a-z])")
+BOLD_LEAD = re.compile(r"^\s*(\*\*|__)(?!\s)(.+?)(?<!\s)\1(\s*[:.\u2014\u2013-])?\s*(\S.*)?$")
+BOLD_SPAN = re.compile(r"(\*\*|__)(?!\s).+?(?<!\s)\1")
+WARNING_WORDS = re.compile(r"(?i)\b(?:warning|caution|danger|careful|do not|don't|never|cannot be undone|"
+                           r"irreversible|destructive|deletes?|overwrites?|data loss)\b")
+
+NO_EXCEPT = r"(?!(?:longer|more|less|matter|doubt|sooner|later|further|way|one\s+else)\b)"
+AUX = (r"(?:can|cannot|can't|could|will|won't|would|should|may|might|must|does|did|do|is|are|was|"
+       r"were|has|have|had|needs|gets?|reaches?|raises?|knows?|holds?|exists?|fires?|appears?|applies|"
+       r"survives?|depends?|sees?)\b|(?:runs|reads|loads|works|matches|changes|writes|touches|moves|"
+       r"breaks|checks|calls|uses|sets|needs)\b(?=\s+(?!(?:for|in|on|at|to|of|and|or|but|is|are|was|were|"
+       r"be|by|with|from|as|than|that|which|when|if|so|only)\b)[A-Za-z_`\"'" + PH + r"])|(?:run|read|load|"
+       r"work|match|change|write|touch|move|break|check|call|use|set|need)\b(?=\s+(?:the|a|an|it|its|"
+       r"this|that|these|those|them|any|anything|their|either|both|one|[`\"'" + PH + r"]))|"
+       r"[a-z]+(?<![su]s)(?<!is)(?:s|ed)\b(?=\s+(?:the|a|an|it|its|them|any|anything|their|every|each|"
+       r"another|his|her|our|your|my)\b|\s+[`\"'" + PH + r"])")
+ABSENCE_SUBJECT = re.compile(r"(?<![\w-])([Nn]o)\s+" + NO_EXCEPT + r"((?:[^\s,.;:!?()]+\s+){1,3}?)(?:" + AUX + r")(?!\s+not\b)(?![,;:)\]])")
+VERB_NO = re.compile(
+    r"\b(?:holds?|held|has|have|had|carr(?:y|ies|ied)|contains?|contained|needs?|needed|takes?|took|"
+    r"gives?|gave|finds?|found|writes?|wrote|returns?|returned|leaves?|left|makes?|made|shows?|showed|"
+    r"sees?|saw|sets?|keeps?|kept|uses?|used|adds?|added|reads?|requires?|required|offers?|offered|"
+    r"exposes?|provides?|provided|produces?|produced|raises?|raised|reports?|reported|prints?|printed|"
+    r"emits?|gets?|got|owns?|defines?|defined|loads?|loaded|matches?|matched|lists?|listed|"
+    r"passes?|passed|draws?|drew|sends?|sent|spends?|touches?|touched|causes?|caused|"
+    r"bears?|knows?|knew|wants?|put|puts|run|runs|ran|write|use|add|leave|give|take|keep|"
+    r"make|carries|ships?|shipped|stores?|stored|records?|recorded)\s+no\s+" + NO_EXCEPT +
+    r"(?=[A-Za-z" + PH + r"\"'])", re.I)
+
+POLY_DEGREE = r"(?:constant|linear|quadratic|cubic|quartic|quintic)\s+terms?\b"
+POLY_TERMS = re.compile(r"\b(?:has|have|had|contains?|contained)\s+no\s+" + POLY_DEGREE +
+                        r"(?:\s+(?:and|or)\s+no\s+" + POLY_DEGREE + r")*", re.I)
+
+PREPOSITIONS = (r"in|on|at|to|for|from|with|by|of|into|onto|under|over|after|before|through|about|"
+                r"like|than|via|per|across|behind|inside|outside|within|without|beyond|toward|towards|"
+                r"around|against|despite|during|until|upon|beside|between|since")
+POINT_VERBS = (r"implements|reuses|extends|overrides|inherits|contains|includes|wraps|removes|deletes|"
+               r"renames|replaces|rewrites|rebuilds|reruns|reverts|touches|"
+               r"fixed|changed|used|ran|edited|opened|applied|merged|built|kept|dropped|removed|called|"
+               r"passed|moved|copied|extended|reverted|followed|skipped|deleted|added|covered|replaced|"
+               r"renamed|reran|implemented|touched|updated|reused|rebuilt|rewrote|wrote|read|tested|"
+               r"checked|loaded|staged|committed|pushed|reviewed")
+BASE_VERBS = (r"use|fix|run|read|edit|open|change|apply|merge|build|keep|drop|remove|call|pass|move|"
+              r"copy|extend|revert|skip|delete|add|cover|replace|rename|rerun|implement|update|check|"
+              r"test|try|load|commit|stage|push|pull|review|write|reuse|rebuild|see|follow|restart")
+NOT_NOUN = set("""the a an this these those that it its they them their we you he she i there here is are
+was were be been being am has have had do does did can could will would should must may might shall not
+no all each every any some if when which who whom whose what how why where to and or but so as of in on
+at by for with from much many only also just still even more less most far such same said both either
+neither""".split())
+THAT_AFTER = re.compile(r"\b(?:(?:" + PREPOSITIONS + r")|(?:" + POINT_VERBS + r")|(?:(?:to|will|would|can|could|should|must|"
+                        r"did|do|does|please|then|and|I|we|you)\s+(?:" + BASE_VERBS + r")))\s+(that)\s+([A-Za-z][\w-]*)", re.I)
+THAT_START = re.compile(r"^\W*(?:(?:" + BASE_VERBS + r")\s+)?(that)\s+([A-Za-z][\w-]*)\b", re.I)
+THAT_IDIOMS = {"way", "said", "being", "is", "much", "alone", "order"}
+THOSE_AFTER = re.compile(r"\b(?:(?:" + PREPOSITIONS + r")|(?:" + POINT_VERBS + r")|(?:(?:to|will|would|can|could|"
+                         r"should|must|did|do|does|please|then|and|I|we|you)\s+(?:" + BASE_VERBS + r")))\s+(those)\s+"
+                         r"([A-Za-z][\w-]*)", re.I)
+THOSE_START = re.compile(r"^\W*(those)\s+([A-Za-z][\w-]*)\b", re.I)
+
+
+def pointing_noun(word):
+    w = word.lower()
+    if w in NOT_NOUN or w in THAT_IDIOMS or w.endswith("ly") or PH in w:
+        return False
+    if w.endswith("ed") and len(w) > 4:
+        return False
+    if w.endswith("s") and not w.endswith(("ss", "us", "is", "ys")):
+        return False
+    return True
+
+COGNITION = set("""than added adds replied replies wrote writes reported reports explained explains argued
+argues claimed claims stated states mentioned mentions observed observes suggested suggests warned warns
+admitted answered agreed agrees decided decides
+see sees saw seen show shows showed shown note notes noted find finds found know knows
+knew say says said mean means meant ensure ensures check checks checked verify verifies verified assume
+assumes assumed confirm confirms confirmed notice notices noticed prove proves proved expect expects
+read reads""".split())
+FINITE = set("is are was were has have had can will would should must may might does do did".split())
+
+
+def complementizer(s, m):
+    if re.match("['\u2019]s\\b", s[m.end():]):
+        return False
+    before = re.findall(r"[A-Za-z]+", s[:m.start(m.lastindex - 1)])[-1:]
+    after = re.findall(r"[A-Za-z]+", s[m.end():])[:1]
+    if not before or before[0].lower() not in COGNITION or not after:
+        return False
+    w = after[0].lower()
+    return w in FINITE or (w.endswith("s") and not w.endswith("ss")) or w.endswith("ed")
+
+
+ABSTRACTIONS = (r"settings?|rules?|options?|tickets?|configs?|configurations?|polic(?:y|ies)|flags?|"
+                r"prompts?|skills?|tiers?|decisions?|sections?|cards?|templates?|modes?|profiles?|"
+                r"permissions?|files?|instructions?|guidelines?|conventions?|specs?|specifications?|"
+                r"registr(?:y|ies)|phases?|commits?|branch(?:es)?|notes?|briefs?|documents?|reports?|"
+                r"plans?|handoffs?")
+THING_NOUNS = (ABSTRACTIONS + r"|vault|readme|audits?|class(?:es)?|structs?|modules?|headers?|bindings?|"
+               r"code|codebase|repos?|repositor(?:y|ies)|workspaces?|checkouts?|tests?|diagrams?|tables?|"
+               r"pages?|changelogs?|wikis?|lines?|sentences?|paragraphs?|items?|bod(?:y|ies)|drafts?|"
+               r"messages?|lists?|records?|logs?|proposals?|findings?|questions?|answers?|repl(?:y|ies)|kits?|"
+               r"steps?|patch(?:es)?|merges?|renames?|rewrites?|sweeps?|scans?|pins?|folders?|"
+               r"director(?:y|ies)|paths?|snapshots?|sequences?|PRs?|pipelines?|checks?|librar(?:y|ies)|"
+               r"toolchains?|versions?|supplements?|preambles?|blockers?|sources?|efforts?|stud(?:y|ies)|"
+               r"chapters?|exemplars?|results?|changes?|strings?|constructors?|entr(?:y|ies)|summar(?:y|ies)|"
+               r"descriptions?|comments?|docstrings?|scripts?|hooks?|commands?|suites?|layouts?|fix(?:es)?|"
+               r"figures?|runners?|builds?|jobs?|runs?|journals?|papers?|columns?|stash(?:es)?|edits?|"
+               r"outputs?|caps?|pdfs?|daemons?|programs?|functions?|methods?|tools?|gates?|classifiers?|tips?|"
+               r"introductions?|upstreams?|hand-overs?")
+CODE_NOUNS = re.compile(r"(?:scripts?|hooks?|commands?|tools?|class(?:es)?|structs?|functions?|methods?|"
+                        r"modules?|headers?|bindings?|code|codebase|tests?|suites?|checks?|builds?|jobs?|runs?|"
+                        r"runners?|pipelines?|librar(?:y|ies)|constructors?|daemons?|programs?|gates?|"
+                        r"classifiers?|compilers?|linkers?|wrappers?|pins?|git|cmake|vim|controllers?|integrators?|"
+                        r"correctors?|solvers?|optimi[sz]ers?|algorithms?|kernels?|shells?|interpreters?|"
+                        r"browsers?|servers?|editors?|[" + PH + r"]+)", re.I)
+CODE_ACTS = set("""return throw raise print write read compute declare define call run set inherit derive
+extend wrap compile propagate append generate use include take start add create delete remove rename stage
+rewrite build pass fail catch compare exit stop skip block accept reject refuse make get have load check
+find match fire log parse convert copy move push commit pull fetch open close wait emit store keep count
+mark replace end finish install apply merge resolve clear reset select pick allow let ask list report send
+contain give point link show""".split())
+MATH_STATEMENTS = (r"bounds?|identit(?:y|ies)|inequalit(?:y|ies)|equalit(?:y|ies)|conditions?|equations?|"
+                   r"estimates?|statements?|claims?|theorems?|lemmas?|corollar(?:y|ies)|propert(?:y|ies)|"
+                   r"relations?|assumptions?|results?|invariants?|formulas?|expansions?|approximations?|reductions?")
+ALLOWED_PAIRS = [
+    (re.compile(r"(?:figures?|figs?|plots?|panels?|ax[ie]s|tables?|diagrams?|pdfs?|charts?|graphs?)", re.I),
+     {"show", "give", "compare", "plot", "display"}),
+    (re.compile(r"(?:comments?|docstrings?|findings?)", re.I), {"cite"}),
+    (re.compile(r"(?:files?|headers?|sources?)", re.I), {"include"}),
+    (re.compile(r"(?:" + MATH_STATEMENTS + r")", re.I),
+     {"hold", "remain", "stay", "follow", "converge", "agree", "apply"}),
+]
+STRONG_VERBS = set("""hold carry cover list name own say tell teach report need gain add sit live land keep
+want know decide refuse allow let expect ask mention describe explain refer lead link touch find confirm
+supersede encode bind bring provide drive mirror supply hide bundle lack reach target send imply require
+demand enter stand come go move stay remain belong depend forbid cost pause adopt reserve assume argue opt
+claim note follow think prefer believe care insist try choose agree permit understand remember forget
+notice promise hope worry intend consider trust tolerate accept reject dislike hate""".split())
+WEAK_VERBS = set("have contain include give make take get open appear count point show cite edit replace turn "
+                 "merge catch call".split())
+NOT_NOUN_FREE = WEAK_VERBS | {"allow", "keep", "go", "stay"}
+NOUN_LIKE = set("list name report need gain mention target claim note count edit cite link lead point "
+                "call record".split())
+MOVE_VERBS = {"link", "lead", "point", "refer"}
+IT_VERBS = set("hold live sit own name carry provide list say tell teach cover need gain report".split())
+IRREGULAR = {"hold": "held", "say": "said", "tell": "told", "teach": "taught", "sit": "sat", "keep": "kept",
+             "know": "knew known", "let": "let", "lead": "led", "find": "found", "bind": "bound",
+             "bring": "brought", "drive": "drove driven", "hide": "hid hidden", "send": "sent",
+             "stand": "stood", "come": "came come", "go": "went gone", "forbid": "forbade forbidden",
+             "cost": "cost", "think": "thought", "choose": "chose chosen", "understand": "understood",
+             "forget": "forgot forgotten", "have": "had", "give": "gave given", "make": "made",
+             "take": "took taken", "get": "got gotten", "show": "showed shown", "refer": "referred",
+             "permit": "permitted", "catch": "caught", "write": "wrote written", "read": "read",
+             "run": "ran run", "set": "set", "throw": "threw thrown", "build": "built"}
+INTRANSITIVE_PAST = {"came", "went", "landed", "stayed", "remained", "sat", "lived", "belonged", "depended",
+                     "appeared"}
+
+
+def verb_forms(base):
+    if base in IRREGULAR:
+        past, pp = IRREGULAR[base].split()[0], IRREGULAR[base].split()[-1]
+    else:
+        if base.endswith("e"):
+            past = base + "d"
+        elif re.search(r"[^aeiou]y$", base):
+            past = base[:-1] + "ied"
+        elif re.search(r"[^aeiou][aeiou][pt]$", base) and base not in ("target", "edit"):
+            past = base + base[-1] + "ed"
+        else:
+            past = base + "ed"
+        pp = past
+    if base == "have":
+        s = "has"
+    elif base == "go":
+        s = "goes"
+    elif re.search(r"(?:s|sh|ch|x|z)$", base):
+        s = base + "es"
+    elif re.search(r"[^aeiou]y$", base):
+        s = base[:-1] + "ies"
+    else:
+        s = base + "s"
+    forms = {}
+    for word, kind in ((base, "base"), (s, "s"), (past, "past"), (pp, "pp")):
+        forms.setdefault(word, set()).add(kind)
+    return forms
+
+
+VERB_FORMS = {}
+for _lemma in STRONG_VERBS | WEAK_VERBS | CODE_ACTS:
+    for _word, _kinds in verb_forms(_lemma).items():
+        VERB_FORMS.setdefault(_word, set()).update((_lemma, k) for k in _kinds)
+
+DETERMINER = (r"(?:the|a|an|its|their|his|her|each|every|one|two|three|both|several|all|any|some|no|this|another|"
+              r"these|those|that|what|which|whose|where|how|when|only|just|neither|either|it|them|our|my|your|"
+              r"whether|why|who|anything|nothing|everything|something)\b")
+OBJECT_NEXT = re.compile(r"\s+(?!(?:only|just)\b)(?:" + DETERMINER + r"|[" + PH + r"\d])", re.I)
+CLAUSE_NEXT = re.compile(r"\s+(?:that|which|what|where|how|when|whether|why|who)\b", re.I)
+SAYING = {"note", "mention", "claim", "report"}
+ADVERB = (r"(?:(?:also|still|now|then|only|never|already|just|always|often|usually|simply|silently|actually|"
+          r"deliberately|explicitly|instead|therefore|thus|hence|reliably|really|rarely)\s+)?")
+AUX = (r"(?:(does|do|did|will|would|can|cannot|could|may|might|must|should|shall|has|have|had)\s+"
+       r"(?:(?:not|never|now|also|still|only|already|always|reliably|really|just)\s+)?)?")
+PERSON_WORDS = (r"users?|readers?|agents?|subagents?|sessions?|writers?|authors?|claudio|"
+                r"person|people|reviewers?|implementers?|orchestrators?|threads?|maintainers?|codex|claude|"
+                r"models?|he|she|you|we|i|they|who|someone|anyone|nobody|everyone|teams?|helpers?|"
+                r"verifiers?|students?|tutors?|teammates?|colleagues?|owners?|callers?|child|children|"
+                r"github|bitbucket|jira|harness(?:es)?|seats?|strangers?|humans?|experts?|newcomers?|developers?|"
+                r"engineers?|advis[eo]rs?|professors?|collaborators?|co-?authors?|recipients?|"
+                r"participants?|audiences?")
+MATH_SUBJECTS = re.compile(r"(?:" + MATH_STATEMENTS + r"|maps?|flows?|orbits?|famil(?:y|ies)|matri(?:x|ces)|"
+                           r"operators?|vectors?|curves?|spaces?|points?|solutions?|sequences?|series|"
+                           r"manifolds?|eigenvalues?|rows?|columns?|segments?|sets?|pairs?|blocks?|steps?|symmetr(?:y|ies)|"
+                           r"flips?|reflections?|involutions?|transformations?|projections?|rotations?|states?|errors?|"
+                           r"ind(?:ex|exes|ices))", re.I)
+REUSE = re.compile(r"\b(options?|settings?|rules?|tickets?|decisions?|polic(?:y|ies)|variants?)\s+"
+                   r"(?:(?:also|still|now|then|only|never|already|just)\s+)?(reuses?|reused)\b", re.I)
+VERB_TAIL = ADVERB + AUX + r"([A-Za-z]+)"
+NOUN_SUBJECT = re.compile(r"(?<![-/.\w])(" + THING_NOUNS + r")(?=\s+(?:(?:that|which)\s+)?" + VERB_TAIL + ")", re.I)
+NF_START = re.compile(r"(?:^|(?<=[\s(\"*]))(?:the|a|an|this|that|each|every|its|their|his|her|my|our|your|no|neither|these|"
+                      r"those|both|all|any|one|two|three|four|five|\d+|[A-Z][\w-]*\d+|[" + PH + r"]+)(?=\s)", re.I)
+NF_WORD = (r"(?:\s+(?!(?:is|are|was|were|be|been|and|or|but|if|when|so|than|as|then|because|while)\b)"
+           r"[\w" + PH + r".'/-]+)")
+NF_SUBJECTS = [re.compile(r"\S+(" + NF_WORD + r"{%d})\s+(?:(?:that|which)\s+)?" % k + VERB_TAIL, re.I)
+               for k in range(6)]
+IT_SUBJECT = re.compile(r"(?:(\S+)\s+)?\b(?:it|which|that)(?=\s+" + VERB_TAIL + ")", re.I)
+LANDED = re.compile(r"(?<![\w-])([\w-]+)\s+(?:has\s+|have\s+)?(landed)\b")
+PRONOUN_HEADS = set("this that these those any all each none one both either neither some".split())
+PREPOSITION_WORDS = {"of", "in", "on", "at", "for", "from", "with", "under", "beside", "into", "to", "by",
+                     "over", "about", "after", "before", "between", "per", "via", "without", "within"}
+THING_PASSIVE = re.compile(
+    r"\b(\w+ed|held|kept|made|set|written|taken|given|shown|run|done|seen|caught|told|taught|found|bound|"
+    r"brought|driven|hidden|sent|known|led)\s+(?:(?:back|out|up|over|only|also)\s+)?by\s+"
+    r"(?:(?:the|a|an|this|that|its|their|each|every|any|some|one)\s+)?(?:[\w-]+\s+)?(" + THING_NOUNS + r")\b"
+    r"(?=\s*(?:[.,;:)]|$)|\s+(?:and|or|of|in|on|at|for|with|to|that|which|when|before|after|if|as)\b)", re.I)
+NOT_AGENT = re.compile(r"(?:followed|preceded|succeeded|replaced|superseded|keyed|indexed|sorted|grouped|"
+                       r"ordered|separated|divided|multiplied|scaled|shifted|offset|increased|reduced|bounded|"
+                       r"spanned|parameteri[sz]ed|identified|labeled|labelled|named)", re.I)
+NAME_KINDS = ("old-name", "person", "ticket", "thing")
+NAMES_DEFAULT = os.path.join("~", ".config", "prose-lint", "names")
+
+
+def names_path(option=None):
+    """Returns the names file of the option, the variable, or the default, and None without one."""
+    for given in (option, os.environ.get("PROSE_LINT_NAMES")):
+        if given:
+            if not os.path.isfile(given):
+                raise ValueError("no such names file: %s" % given)
+            return given
+    default = os.path.expanduser(NAMES_DEFAULT)
+    return default if os.path.isfile(default) else None
+
+
+def read_names(path):
+    """Returns the regexes of each kind in a names file."""
+    names = {k: [] for k in NAME_KINDS}
+    if path is None:
+        return names
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if parts[0] not in names or len(parts) < 2:
+                raise ValueError("%s:%d: expected \"KIND REGEX\" with KIND one of %s"
+                                 % (path, n, ", ".join(NAME_KINDS)))
+            try:
+                re.compile(parts[1])
+            except re.error as e:
+                raise ValueError("%s:%d: bad regex: %s" % (path, n, e))
+            names[parts[0]].append(parts[1])
+    return names
+
+
+def configure(names):
+    """Compiles the patterns that take private names, from a dict of regexes per kind."""
+    global OLD_NAME, PERSON, TICKET_SUBJECT, THING_POSSESSIVE
+    alt = lambda kind: "".join(r + "|" for r in names.get(kind, ()))
+    old = "|".join(names.get("old-name", ()))
+    OLD_NAME = re.compile(r"(?<![\w\\-])(?:" + old + r")(?![\w-])") if old else None
+    PERSON = re.compile(r"(?:" + alt("person") + PERSON_WORDS + r")", re.I)
+    TICKET_SUBJECT = re.compile(r"(?<![\w-])(" + alt("ticket") + r"\d{3}|[" + PH + r"]+)(?=\s+" + VERB_TAIL + ")")
+    THING_POSSESSIVE = re.compile(
+        r"(?:(?<![\w-])(?<!Claude )(?:" + alt("ticket") + r"\d{3}|" + alt("thing") + r"(?i:literature|"
+        r"clones?|articles?|members?|trees?|" + THING_NOUNS + r"))|[" + PH + r"]+)['’]s\b")
+
+
+try:
+    NAMES_ERROR = None
+    configure(read_names(names_path()))
+except (ValueError, OSError) as _e:
+    NAMES_ERROR = str(_e)
+    configure({})
+
+
+def verb_reading(word, aux, rest, plural):
+    w = word.lower()
+    kinds = VERB_FORMS.get(w)
+    if not kinds:
+        return None
+    a = (aux or "").lower()
+    for lemma, kind in sorted(kinds):
+        if a in ("has", "have", "had"):
+            ok = kind == "pp"
+        elif a:
+            ok = kind == "base"
+        elif kind == "s":
+            ok = plural is not True
+        elif kind == "base":
+            ok = plural is True
+        elif kind == "past":
+            ok = w in INTRANSITIVE_PAST or bool(OBJECT_NEXT.match(rest))
+        else:
+            ok = False
+        if not ok:
+            continue
+        if lemma in NOUN_LIKE and not a and not (
+                (OBJECT_NEXT.match(rest) and (lemma in SAYING or not CLAUSE_NEXT.match(rest)))
+                or (lemma in MOVE_VERBS and re.match(r"\s+(?:to|into|at)\b", rest))):
+            continue
+        if lemma == "call" and not re.match(r"\s+[" + PH + r"]", rest):
+            continue
+        return lemma
+    return None
+
+
+def is_plural(noun):
+    n = noun.lower()
+    return n.endswith("s") and not n.endswith(("ss", "us", "is", "ys")) and n not in ("status", "series")
+
+
+IDENTIFIER = re.compile(r"[A-Z][a-z0-9]+[A-Z]\w*|[A-Za-z]\w*_\w+|\w+\(\)")
+
+
+def allowed(noun, lemma):
+    if (CODE_NOUNS.fullmatch(noun) or IDENTIFIER.fullmatch(noun)) and lemma in CODE_ACTS:
+        return True
+    return any(p.fullmatch(noun) and lemma in verbs for p, verbs in ALLOWED_PAIRS)
+
+
+def code_span(u, offset):
+    line, col = u.locate(offset)
+    return u.lines.get(line, "")[col:col + 1] in ("`", "/", "~", ".")
+
+
+def tail_reading(m, s, plural):
+    lemma = verb_reading(m.group(3), m.group(2), s[m.end(3):], plural)
+    if lemma or not m.group(2) or not OBJECT_NEXT.match(s[m.end(2):]):
+        return lemma, m.end(3)
+    return verb_reading(m.group(2), None, s[m.end(2):], plural), m.end(2)
+
+
+def thing_subjects(s, code_at=lambda x: True):
+    spans = []
+    for m in NOUN_SUBJECT.finditer(s):
+        noun = m.group(1)
+        lemma, end = tail_reading(m, s, is_plural(noun))
+        if lemma and lemma in STRONG_VERBS | WEAK_VERBS and not allowed(noun, lemma):
+            spans.append((m.start(), end))
+    for st in NF_START.finditer(s):
+        if st.group(0)[0] == PH and not code_at(st.start()):
+            continue
+        before = s[:st.start()].split()[-1:]
+        if before and before[0].lower() in PREPOSITION_WORDS:
+            continue
+        found = ((m,) + tail_reading(m, s, None) for m in (p.match(s, st.start()) for p in NF_SUBJECTS) if m)
+        m, lemma, end = next((x for x in found if x[1]), (None, None, None))
+        if not m:
+            continue
+        np = (st.group(0) + m.group(1)).split()
+        head = np[0]
+        for w in np[1:]:
+            if w.lower() in PREPOSITION_WORDS:
+                break
+            head = w
+        if PERSON.fullmatch(head.strip(".'")) or head.lower() in PREPOSITION_WORDS | PRONOUN_HEADS \
+                or head.lower().endswith("ly") or (len(head) <= 2 and not head.isdigit()) \
+                or MATH_SUBJECTS.fullmatch(head) or any(PERSON.fullmatch(w) for w in np[-2:]):
+            continue
+        if lemma not in STRONG_VERBS or lemma in NOT_NOUN_FREE:
+            continue
+        if is_plural(head) and s[end - 1] == "s" and not (end == m.end(3) and m.group(2)):
+            continue
+        if allowed(head, lemma):
+            continue
+        spans.append((st.start(), end))
+    for m in IT_SUBJECT.finditer(s):
+        lemma, end = tail_reading(m, s, False)
+        if m.group(1) and PERSON.fullmatch(m.group(1).strip(",")):
+            continue
+        if lemma in IT_VERBS and (lemma != "hold" or OBJECT_NEXT.match(s[end:])):
+            spans.append((m.start(), end))
+    for m in TICKET_SUBJECT.finditer(s):
+        if m.group(1)[0] == PH and not code_at(m.start()):
+            continue
+        lemma, end = tail_reading(m, s, False)
+        if lemma and lemma in STRONG_VERBS | WEAK_VERBS and not allowed(m.group(1), lemma):
+            spans.append((m.start(), end))
+    for m in LANDED.finditer(s):
+        if not PERSON.fullmatch(m.group(1)):
+            spans.append((m.start(), m.end()))
+    for m in THING_PASSIVE.finditer(s):
+        if not NOT_AGENT.fullmatch(m.group(1)) and not CODE_NOUNS.fullmatch(m.group(2)):
+            spans.append((m.start(), m.end()))
+    spans.extend((m.start(), m.end()) for m in REUSE.finditer(s))
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+OWN_HABIT = re.compile(r"(?<!\bon )(?<!\bof )(?:\b(?:its|their|his|her)|[^\s]+'s)\s+own\b", re.I)
+OWN_MIN_COUNT = 2
+
+
+def british_pattern():
+    our = ("col|behavi|fav|hon|lab|neighb|flav|hum|rum|harb|vap|arm|endeav|sav|od|vig|rig|clam|"
+           "parl|savi|val|splend|tum|cand|ard|ferv")
+    ise = ("organ|recogn|real|normal|optim|minim|maxim|initial|visual|summar|priorit|character|"
+           "parameter|parametr|general|special|standard|final|util|synchron|serial|custom|emphas|"
+           "critic|apolog|author|categor|central|decentral|digit|discret|linear|local|material|memor|"
+           "modern|neutral|penal|polar|rational|regular|stabil|sanit|token|vector|symmetr|diagonal|"
+           "nondimensional|dimensional|capital|formal|harmon|ideal|item|mobil|natural|personal|"
+           "popular|pressur|theor|trivial|equal|global|parallel|random|synthes|hypothes|sensit|energ|"
+           "magnet|marginal|steril|symbol|jeopard|scrutin|subsid|agon|antagon|dramat|econom|epitom|"
+           "familiar|fantas|fertil|galvan|hypnot|immun|ital|legitim|metabol|monopol|moral|ostrac|"
+           "oxid|patron|plagiar|privat|public|pulver|radical|revolution|romantic|satir|scandal|"
+           "social|stigmat|sympath|systemat|tantal|terror|urban|vandal|verbal|victim|vocal|western|"
+           "mechan|modular|quantis|quant|parenthes|containeris|container|vectoris|tensor|regularis|"
+           "anonym|amortis|amort|catalog|colon|computeris|criminal|desensit|deputis|digitis|"
+           "emphas|fossil|hospital|human|industrial|internal|legal|liberal|lion|maxim|minim|"
+           "miniatur|nominal|novel|optimis|organis|polar|real|recogn|summar|unitar|visual")
+    ise_words = r"(?:re|de|un|over|under|non|pre|co)?(?:%s)is(?:e|es|ed|ing|ation|ations|er|ers|able)" % ise
+    yse = r"(?:analy|paraly|cataly|dialy|electroly|hydroly)s(?:e|ed|ing|er|ers)"
+    our_words = r"(?:%s)our[a-z]*" % our
+    re_words = (r"(?:(?:bary|epi)?centre|(?:bary|epi)?centres|centred|metre|metres|kilometre|kilometres|centimetre|centimetres|"
+                r"millimetre|millimetres|litre|litres|fibre|fibres|theatre|theatres|calibre|spectre|"
+                r"lustre|sombre|meagre|sabre|manoeuvre|manoeuvres|manoeuvred|manoeuvring)")
+    ll_words = (r"(?:travell(?:ed|ing|er|ers)|modell(?:ed|ing|er|ers)|labell(?:ed|ing)|cancell(?:ed|ing)|"
+                r"signall(?:ed|ing)|fuell(?:ed|ing)|levell(?:ed|ing)|totall(?:ed|ing)|channell(?:ed|ing)|"
+                r"counsell(?:ed|ing|or)|marshall(?:ed|ing)|tunnell(?:ed|ing)|quarrell(?:ed|ing)|"
+                r"diall(?:ed|ing)|equall(?:ed|ing)|marvell(?:ed|ing|ous)|panell(?:ed|ing)|"
+                r"pencill(?:ed|ing)|rivall(?:ed|ing)|unravell(?:ed|ing)|jewellery|woollen|fulfil|fulfils|"
+                r"enrol|enrols|enrolment|instalment|instalments|instil|instils|skilful|wilful|distil|distils)")
+    misc = (r"(?:grey|greys|greyed|catalogue|catalogues|catalogued|analogue|analogues|programme|programmes|"
+            r"cheque|cheques|tyre|tyres|aluminium|sceptic|sceptical|scepticism|plough|ploughs|draught|"
+            r"draughts|mould|moulds|moulded|smoulder|whilst|amongst|learnt|spelt|judgement|judgements|"
+            r"acknowledgement|acknowledgements|ageing|artefact|artefacts|storey|storeys|practise|"
+            r"practised|practising|licence|licences|defence|defences|offence|offences|pretence|focussed|"
+            r"focussing|orientated|aeroplane|aeroplanes|encyclopaedia|anaesthe\w*|haemo\w*|paediatric\w*|"
+            r"oesophag\w*|foetus|kerb|pyjamas|moustache|speciality|specialities|towards?\b(?!x))")
+    return re.compile(r"\b(?:%s|%s|%s|%s|%s|%s)\b" % (ise_words, yse, our_words, re_words, ll_words, misc), re.I)
+
+
+BRITISH = british_pattern()
+GLOSSED = r"[A-Za-z][\w-]*(?:\s+\([^()\n]*\))?"
+WORD_LIST = re.compile(GLOSSED + r"(?:,\s+(?:(?:and|or)\s+)?" + GLOSSED + r")+")
+
+
+def mentions(text, pattern):
+    spans = []
+    for m in WORD_LIST.finditer(text):
+        items = [w for w in re.findall(r"[A-Za-z][\w-]*", m.group(0)) if w not in ("and", "or")]
+        if sum(1 for w in items if pattern.fullmatch(w)) >= 2:
+            spans.append((m.start(), m.end()))
+    return spans
+
+
+def inside(m, spans):
+    return any(a <= m.start() and m.end() <= b for a, b in spans)
+BRITISH_ALLOWED = {"toward", "towards"}
+
+COMMIT_ARTICLE = re.compile(r"^(?:\[[^\]]+\]\s*)?(?:[A-Z][A-Z0-9]+-\d+[:,]?\s+)?(?:[\w./-]+:\s+)?"
+                            r"([A-Za-z][\w-]*)\s+(the|a|an)\b(?!\s*[-:,])", re.I)
+COMMIT_SKIP = re.compile(r"^(?:Merge |Revert |snapshot |fixup! |squash! |amend! )")
+
+BARE_LEAD = re.compile(r"(?i)(?:^|(?<=[^\w" + PH + r"]))(because|since|if|when|with|for|at|in)\s+$")
+MATH_TEXT = re.compile(r"\\(?:text|textrm|textup|textnormal|mathrm|operatorname|mbox|si|SI|unit)\*?\s*\{[^{}]*\}")
+GREEK = re.compile(r"\\(?:var)?(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|xi|pi|"
+                   r"rho|sigma|tau|upsilon|phi|chi|psi|omega|ell|nabla|partial)(?![A-Za-z])", re.I)
+
+VAGUE = re.compile(r"(?i)(?<![\w\\-])(?:floors?|gat(?:e|es|ed|ing)|fenc(?:e|es|ed|ing)|arms?|armed|"
+                   r"anchor(?:s|ed|ing)?|cap(?:s|ped|ping)?|chunk(?:s|ed|ing)?|spik(?:e|es|ed|ing)|bands?|"
+                   r"slic(?:e|es|ed|ing)|dip(?:s|ped|ping)?|park(?:s|ed|ing)?|lag(?:s|ged|ging)?|gaps?)(?![\w-])")
+BANNED_VERB = re.compile(r"(?i)(?<![\w\\-])(?:holds?|holding|held|draws?|drawing|drawn|drew)(?![\w-])")
+VERB_BEFORE = re.compile(r"(?i)\b(?:we|i|you|they|he|she|it|to|will|would|can|could|should|must|may|might|shall|do|"
+                         r"does|did|not|also|still|often|always|never|usually|then|now|consistently|slightly|"
+                         r"typically|only|further|already|sometimes|again)\s+$")
+VERB_AFTER = re.compile(r"(?i)\s+(?:behind|by|the|a|an|it|them|this|these|those|its|their|our|until)\b")
+BE_BEFORE = re.compile(r"(?i)\b(?:is|are|was|were|be|been|being|am|keeps?|kept|by)\s+$")
+DETERMINER_BEFORE = re.compile(r"(?i)\b(?:the|a|an|its|their|our|this|these|those|each|every|no|of)\s+$")
+
+
+def is_symbol(math):
+    s = MATH_TEXT.sub(" ", math)
+    return bool(GREEK.search(s) or re.search(r"[A-Za-z]", re.sub(r"\\[A-Za-z]+", " ", s)))
+
+
+def vague_verb(word, before, after):
+    w = word.lower()
+    if w.endswith("ed"):
+        return not DETERMINER_BEFORE.search(before)
+    if w.endswith("ing"):
+        return bool(BE_BEFORE.search(before) or VERB_AFTER.match(after))
+    return bool(VERB_BEFORE.search(before) or VERB_AFTER.match(after))
+
+
+CITE_ALLOWED_BEFORE = re.compile(r"(?i)(?:\bauthors?|\b(?:table|figure|fig\.|section|sec\.|eq\.|equation|theorem|"
+                                 r"lemma|proposition|corollary|appendix|chapter|page|p\.)\s*[\d" + PH + r"]+[a-z]?)\s*$")
+CITE_AFTER = re.compile(r"\b(?:of|after)\s+$", re.I)
+TEXTUAL_CITE = re.compile(r"\\(?:[cC]ite|[cC]itet|citealt|citeauthor|[tT]extcite)\b")
+CITE_PLAIN = re.compile(r"\b(?:of|after)\s+[A-Z][\w'-]+(?:\s+et\s+al\.|\s+and\s+[A-Z][\w'-]+)?\s*"
+                        r"\((?:19|20)\d\d[a-z]?\)")
+
+HEADING_LINE = re.compile(r"^\s*(?:#{1,6}\s|\\(?:part|chapter|section|subsection|subsubsection)\*?[\[{])")
+TITLE_WORD = re.compile(r"[A-Z][a-z]+")
+
+
+def proper_names(units):
+    names = set()
+    for u in units:
+        if u.kind == "heading":
+            continue
+        text = mask_quotes(u.text)
+        for a, b in sentences(text, True):
+            found = re.findall(r"[A-Za-z][\w']*", text[a:b])
+            names.update(w for w in found[1:] if TITLE_WORD.fullmatch(w))
+    return names
+
+
+def heading_problems(title, names):
+    tokens = title.split()
+    count = sum(1 for tok in tokens if re.search(r"[A-Za-z" + PH + "]", tok))
+    capitals = []
+    after_colon = False
+    for i, tok in enumerate(tokens):
+        parts = [x for x in re.split(r"[-\u2013\u2014/]+", tok.strip(".,;:()[]\"'")) if x]
+        for j, part in enumerate(parts):
+            if (i, j) == (0, 0) or after_colon or part.endswith(("'s", "\u2019s")):
+                continue
+            if TITLE_WORD.fullmatch(part) and part not in names:
+                capitals.append(part)
+        if parts:
+            after_colon = tok.endswith(":")
+    problems = []
+    if count > 4:
+        problems.append("%d words" % count)
+    if capitals:
+        problems.append("capitalized " + ", ".join('"%s"' % c for c in capitals))
+    return problems
+
+
+class Finding:
+    __slots__ = ("path", "line", "rule", "severity", "excerpt", "message")
+
+    def __init__(self, path, line, rule, severity, excerpt, message=None):
+        self.path, self.line, self.rule, self.severity = path, line, rule, severity
+        self.excerpt = excerpt
+        self.message = message or RULE[rule][3]
+
+    def as_dict(self):
+        return {"path": self.path, "line": self.line, "rule": RULE[self.rule][1], "id": self.rule,
+                "severity": self.severity, "text": self.excerpt, "message": self.message}
+
+    def text(self):
+        quoted = ' "%s"' % self.excerpt if self.excerpt else ""
+        return "%s:%d: %s: %s (%s)%s: %s" % (self.path, self.line, self.severity,
+                                             rule_label(self.rule), self.rule, quoted, self.message)
+
+
+def sentence_case(msg):
+    return msg[:1].upper() + msg[1:]
+
+
+def excerpt(unit, a, b, pad=25):
+    line, col = unit.locate(a)
+    orig = unit.lines.get(line, "")
+    end_line, end_col = unit.locate(max(a, b - 1))
+    stop = end_col + 1 if end_line == line else len(orig)
+    lo = max(0, col - pad)
+    hi = min(len(orig), stop + pad)
+    s = orig[lo:hi].strip()
+    if lo > 0:
+        s = "\u2026" + s
+    if hi < len(orig):
+        s = s + "\u2026"
+    return line, s.replace('"', "'")
+
+
+class Document:
+    def __init__(self, path, surface):
+        self.path = path
+        self.surface = surface
+        self.units = []
+        self.displays = []
+        self.comment_lines = 0
+        self.long_lines = 0
+        self.kind = None
+
+
+def check(doc, disabled):
+    findings = []
+    surface = doc.surface
+    on = lambda rid: rid not in disabled
+
+    def add(unit, a, b, rid, sev, msg=None):
+        line, ex = excerpt(unit, a, b)
+        findings.append(Finding(doc.path, line, rid, sev, ex, msg))
+
+    st = {"words": 0, "sentences": [], "semicolons": 0, "em_dashes": 0, "dodges": 0, "so": 0,
+          "eg": 0, "ie": 0, "example_phrases": [], "bold_spans": 0, "bold_lead_ins": 0, "items": 0, "units": 0,
+          "headings": 0, "semicolon_lines": set(), "subject_len": None, "subject_article": 0}
+    so_hits = []
+    own_hits = []
+    names = None
+    first_prose = None
+    for u in doc.units:
+        text = mask_quotes(u.text)
+        nwords = len(words(text))
+        if u.kind == "heading":
+            st["headings"] += 1
+        else:
+            st["words"] += nwords
+            st["units"] += 1
+            if u.kind == "item":
+                st["items"] += 1
+            if first_prose is None and nwords:
+                first_prose = u
+        st["bold_spans"] += len(BOLD_SPAN.findall(text))
+
+        for m in SEMICOLON.finditer(text):
+            if ENTITY.search(text[max(0, m.start() - 12):m.end()]):
+                continue
+            if u.kind == "item" and re.match(r"\s*(?:(?:and|or)\s*)?$", text[m.end():]):
+                continue
+            st["semicolons"] += 1
+            st["semicolon_lines"].add(u.locate(m.start())[0])
+            if on("semicolon"):
+                add(u, m.start(), m.end(), "semicolon", "error")
+        for m in EM_DASH.finditer(text):
+            if m.group(0) == "---" and (not text[:m.start()].strip(PH + " ") or not text[m.end():].strip(PH + " ")):
+                continue
+            st["em_dashes"] += 1
+            if on("em-dash"):
+                add(u, m.start(), m.end(), "em-dash", "error")
+        for pat, sev in ((EN_SPACED, "error"), (DOUBLE_HYPHEN, "error"), (SPACED_HYPHEN, "warn")):
+            for m in pat.finditer(text):
+                if pat is SPACED_HYPHEN and minus_sign(text, m):
+                    continue
+                if pat is DOUBLE_HYPHEN and GIT_COMMAND.search(text[:m.start()]):
+                    continue
+                if pat is EN_SPACED and re.search(r"\d$", text[:m.start()]) and re.match(
+                        r"(?:\d|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b)", text[m.end():]):
+                    continue
+                st["dodges"] += 1
+                if on("dash-dodge"):
+                    add(u, m.start(), m.end(), "dash-dodge", sev)
+        for m in ARROW.finditer(text):
+            if arrow_exempt(text, m, u.kind):
+                continue
+            if on("arrow"):
+                add(u, m.start(), m.end(), "arrow", "warn")
+        for m in SPACED_PLUS.finditer(text):
+            if u.kind != "cell" and not plus_sign(text, m) and on("plus"):
+                add(u, m.start(), m.end(), "plus", "warn")
+        listed = mentions(text, INTENSIFIER)
+        for m in INTENSIFIER.finditer(text):
+            near = re.findall(r"[A-Za-z]+", text[max(0, m.start() - 20):m.start()])[-1:] + \
+                re.findall(r"[A-Za-z]+", text[m.end():m.end() + 20])[:1]
+            if any(w.lower() in EXACT_MATH for w in near):
+                continue
+            if text[m.start() - 1:m.start()] == "-" or re.match(r"\s+(?:\d|(?:one|two|three|four|five|six|"
+                                                               r"seven|eight|nine|ten|once|twice)\b)", text[m.end():],
+                                                               re.I) or \
+                    (re.search(r"(?:\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten))\s+$",
+                               text[:m.start()], re.I) and re.match(r"\s*(?:[,.;:)\]]|$)", text[m.end():])):
+                continue
+            if text[:m.start()].rstrip().endswith(PH):
+                continue
+            if re.match(r"\s+(?:the|those)\s+(?:[\w-]+\s+){1,3}?(?:under|for|in|on)\s+which\b", text[m.end():], re.I):
+                continue
+            if on("intensifier") and not inside(m, listed):
+                add(u, m.start(), m.end(), "intensifier", "warn")
+        for m in SO.finditer(text):
+            st["so"] += 1
+            so_hits.append((u, m.start(), m.end()))
+        st["eg"] += len(EG.findall(text))
+        st["example_phrases"].extend((u, m.start(), m.end()) for m in EXAMPLE_PHRASE.finditer(text))
+        st["ie"] += len(IE.findall(text))
+        for m in EG_FORM.finditer(text):
+            if re.search(r"\d\s+$", text[:m.start()]):
+                continue
+            if re.search(r",\s*$", text[:m.start()]) and re.match(r"\s*[A-Za-z]+[,)]", text[m.end():]):
+                continue
+            if re.search(r"(?i)\b(?:e\.g\.|i\.e\.)\s+(?:and|or)\s+$", text[:m.start()]):
+                continue
+            if on("eg-ie"):
+                add(u, m.start(), m.end(), "eg-ie", "warn")
+        listed = mentions(text, BRITISH)
+        for m in BRITISH.finditer(text):
+            if m.group(0).lower() in BRITISH_ALLOWED or inside(m, listed):
+                continue
+            if m.group(0)[0].isupper() and (re.search(r"\b[A-Z][\w-]*\s+$", text[:m.start()])
+                                           or re.match(r"\s+(?:[A-Z]|\()", text[m.end():])):
+                continue
+            if on("british"):
+                add(u, m.start(), m.end(), "british", "warn")
+        cited = re.search(r"\((?:19|20)\d\d[a-z]?\)", text) and re.search(
+            r"doi|arxiv", " ".join(u.lines.get(pc[0], "") for pc in u.pieces), re.I)
+        for m in NON_HYPHEN.finditer(text):
+            if on("non-hyphen") and not cited:
+                add(u, m.start(), m.end() + 6, "non-hyphen", "error")
+        if u.kind in ("para", "item", "desc"):
+            m = BOLD_LEAD.match(text)
+            if m and m.group(4) and re.search(r"[A-Za-z0-9" + PH + "]", m.group(4)) \
+                    and (m.group(2)[-1] in ".:!?" or m.group(3)) \
+                    and not re.match(r"(?i)(?:warning|caution|danger)\b", m.group(2)):
+                st["bold_lead_ins"] += 1
+                if on("bold-lead-in"):
+                    add(u, 0, min(len(text), m.end(2) + 2), "bold-lead-in", "error")
+        if surface == "chat" and on("bold-chat"):
+            lead = BOLD_LEAD.match(text) if u.kind in ("para", "item", "desc") else None
+            for m in BOLD_SPAN.finditer(text):
+                if lead and m.start() == lead.start(1):
+                    continue
+                if not WARNING_WORDS.search(m.group(0)):
+                    add(u, m.start(), m.end(), "bold-chat", "warn")
+        if u.kind == "subject":
+            subject = u.pieces[0][2]
+            orig = u.lines.get(u.pieces[0][0], "").strip()
+            st["subject_len"] = len(orig)
+            m = COMMIT_ARTICLE.match(text)
+            if m and not COMMIT_SKIP.match(orig):
+                st["subject_article"] = 1
+                if on("commit-article"):
+                    add(u, m.start(2), m.end(2), "commit-article", "error")
+        if on("banned-verb"):
+            for m in BANNED_VERB.finditer(text):
+                w, before, after = m.group(0), text[:m.start()], text[m.end():]
+                if w.isupper():
+                    continue
+                if w.lower() == "drawing" and (DETERMINER_BEFORE.search(before) or not (
+                        BE_BEFORE.search(before) or VERB_AFTER.match(after))):
+                    continue
+                add(u, m.start(), m.end(), "banned-verb", "error")
+        if on("old-name") and OLD_NAME is not None:
+            for m in OLD_NAME.finditer(text):
+                add(u, m.start(), m.end(), "old-name", "error")
+        if on("vague-word") and surface != "comment":
+            listed = mentions(text, VAGUE)
+            spans = sentences(text, True)
+            for m in VAGUE.finditer(text):
+                w = m.group(0)
+                if (w.isupper() and len(w) > 1) or inside(m, listed):
+                    continue
+                if w.lower() == "fenced" and re.match(r"\s+(?:\S+\s+)?blocks?\b", text[m.end():]):
+                    continue
+                if w.lower().startswith(("park", "lag")) and \
+                        not vague_verb(w, text[:m.start()], text[m.end():]):
+                    continue
+                if w.lower().startswith("gap") and any(
+                        a <= m.start() < b and re.search(r"(?i)\bbetween\b", text[a:b]) for a, b in spans):
+                    continue
+                add(u, m.start(), m.end(), "vague-word", "warn")
+        if u.kind == "heading" and surface == "paper" and on("heading-case") \
+                and HEADING_LINE.match(u.lines.get(u.pieces[0][0], "")):
+            if names is None:
+                names = proper_names(doc.units)
+            title = re.sub(r"\s*(?:\{#[^}]*\}|#+)\s*$", "", u.text.strip())
+            problems = heading_problems(title, names)
+            if problems:
+                start = len(u.text) - len(u.text.lstrip())
+                add(u, start, start + len(title), "heading-case", "warn", "%s. %s" % (
+                    sentence_case(" and ".join(problems)),
+                    sentence_case(RULE["heading-case"][3])))
+        if u.kind == "heading":
+            continue
+        if surface in NOTE_LIKE and on("textual-cite"):
+            for m in re.finditer("[" + PH + "]+", text):
+                line, col = u.locate(m.start())
+                lead = CITE_AFTER.search(text[:m.start()])
+                if lead and not CITE_ALLOWED_BEFORE.search(text[:lead.start()]) \
+                        and TEXTUAL_CITE.match(u.lines.get(line, "")[col:]):
+                    add(u, lead.start(), m.end(), "textual-cite", "warn")
+            for m in CITE_PLAIN.finditer(text):
+                if not CITE_ALLOWED_BEFORE.search(text[:m.start()]):
+                    add(u, m.start(), m.end(), "textual-cite", "warn")
+
+        for a, b in sentences(text, True):
+            s = text[a:b]
+            n = len(words(s))
+            if n:
+                st["sentences"].append(n)
+            if n > LONG_SENTENCE and on("sentence-length"):
+                sev = "error" if surface in STRICT_LENGTH else "warn"
+                head = " ".join(words(u.lines.get(u.locate(a)[0], "")[u.locate(a)[1]:])[:10])
+                findings.append(Finding(doc.path, u.locate(a)[0], "sentence-length", sev,
+                                        head.replace('"', "'") + " \u2026",
+                                        "%d words. %s" % (n, sentence_case(RULE["sentence-length"][3]))))
+            if surface != "comment" and u.kind != "cell" and on("bare-symbol"):
+                for m in re.finditer("[" + PH + "]+", s):
+                    lead = BARE_LEAD.search(s[:m.start()])
+                    if not (lead or not s[:m.start()].strip()) or s[m.end():m.end() + 1] == "-":
+                        continue
+                    line, col = u.locate(a + m.start())
+                    orig = u.lines.get(line, "")[col:col + m.end() - m.start()]
+                    if re.match(r"\$|\\\(", orig) and is_symbol(orig):
+                        add(u, a + (lead.start(1) if lead else m.start()), a + m.end(), "bare-symbol", "warn")
+            poly = [(m.start(), m.end()) for m in POLY_TERMS.finditer(s)]
+            spans = [(m.start(), m.end() + 8) for m in VERB_NO.finditer(s)
+                     if not any(x <= m.start() < y for x, y in poly)]
+            for m in ABSENCE_SUBJECT.finditer(s):
+                pre = s[:m.start()].split()
+                if pre and pre[-1].lower() in ("with", "or", "yes"):
+                    continue
+                if any(x <= m.start() < y for x, y in spans + poly):
+                    continue
+                spans.append((m.start(), m.end()))
+            if on("absence"):
+                for x, y in sorted(spans):
+                    add(u, a + x, a + y, "absence", "error")
+            for m in list(THAT_AFTER.finditer(s)) + list(THAT_START.finditer(s)):
+                if not pointing_noun(m.group(m.lastindex)) or complementizer(s, m):
+                    continue
+                if on("that-pointer"):
+                    k = m.lastindex - 1
+                    add(u, a + m.start(k), a + m.end(), "that-pointer", "warn")
+            for m in list(THOSE_AFTER.finditer(s)) + list(THOSE_START.finditer(s)):
+                w = m.group(2).lower()
+                if w.endswith("s") and not w.endswith("ss") and w not in NOT_NOUN and on("that-pointer"):
+                    add(u, a + m.start(1), a + m.end(), "that-pointer", "warn")
+            if on("thing-subject"):
+                for x, y in thing_subjects(s, lambda x: code_span(u, a + x)):
+                    add(u, a + x, a + y, "thing-subject", "warn")
+            if on("thing-possessive"):
+                for m in THING_POSSESSIVE.finditer(s):
+                    if s[m.start()] == PH and not code_span(u, a + m.start()):
+                        continue
+                    add(u, a + m.start(), a + m.end(), "thing-possessive", "warn")
+            for m in OWN_HABIT.finditer(s):
+                own_hits.append((u, a + m.start(), a + m.end()))
+
+    if doc.kind == "markdown" and surface in NOTE_LIKE | {"instruction"} and on("hard-wrap"):
+        for run in paragraph_runs(doc.units):
+            lens = [len(run[0].lines.get(ln, "").rstrip()) for ln in run_lines(run)]
+            if len(lens) >= 3:
+                inner = lens[:-1]
+                ends = [run[0].lines.get(ln, "").rstrip()[-1:] for ln in run_lines(run)[:-1]]
+                if 50 <= max(inner) <= 120 and min(inner) >= 0.75 * max(inner) \
+                        and sum(1 for e in ends if e not in ".!?:") >= len(ends) / 2.0:
+                    first = run[0].pieces[0][0]
+                    findings.append(Finding(doc.path, first, "hard-wrap", "warn", "",
+                                            "%d lines wrapped at about %d columns. %s" % (
+                                                len(lens), max(inner), sentence_case(RULE["hard-wrap"][3]))))
+
+    if doc.displays and on("display-colon"):
+        ends = {}
+        for u in doc.units:
+            if u.kind != "heading":
+                ends[u.pieces[-1][0]] = u
+        for d in doc.displays:
+            for back in (0, 1, 2):
+                u = ends.get(d - back)
+                if u is not None:
+                    t = u.text.rstrip()
+                    if t.endswith(":"):
+                        add(u, len(t) - 1, len(t), "display-colon", "warn")
+                    break
+
+    if len(own_hits) >= OWN_MIN_COUNT and surface in NOTE_LIKE | {"comment", "commit"} and on("own-habit"):
+        for u, a, b in own_hits:
+            add(u, a, b, "own-habit", "warn", '"own" appears %d times. %s' % (
+                len(own_hits), sentence_case(RULE["own-habit"][3])))
+
+    w = max(st["words"], 1)
+    if st["so"] >= SO_MIN_COUNT and 1000.0 * st["so"] / w > SO_LIMIT_PER_1000 and on("so-density"):
+        msg = '", so" appears %d times in %d words (%.1f per 1,000 words, above %.1f). %s' % (
+            st["so"], st["words"], 1000.0 * st["so"] / w, SO_LIMIT_PER_1000, sentence_case(RULE["so-density"][3]))
+        for u, a, b in so_hits:
+            add(u, a, b, "so-density", "warn", msg)
+    if surface in NOTE_LIKE | {"instruction", "chat"} and st["eg"] + st["ie"] == 0 \
+            and len(st["example_phrases"]) >= EGIE_MIN_PHRASES and on("eg-ie-rate"):
+        u, a, b = st["example_phrases"][0]
+        add(u, a, b, "eg-ie-rate", "warn",
+            '"such as", "for example", or "for instance" appears %d times and e.g. never. %s' % (
+                len(st["example_phrases"]), sentence_case(RULE["eg-ie-rate"][3])))
+
+    findings.sort(key=lambda f: (f.line, rule_order(f.rule)))
+    return findings, summarize(doc, st, findings)
+
+
+def paragraph_runs(units):
+    runs, cur = [], []
+    for u in units:
+        if u.kind not in ("para", "item"):
+            if cur:
+                runs.append(cur)
+            cur = []
+            continue
+        if cur and u.kind == "para" and u.pieces[0][0] == cur[-1].pieces[-1][0] + 1:
+            cur.append(u)
+        else:
+            if cur:
+                runs.append(cur)
+            cur = [u]
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def run_lines(run):
+    return [p[0] for u in run for p in u.pieces]
+
+
+def summarize(doc, st, findings):
+    lens = st["sentences"]
+    w = st["words"]
+    k = 1000.0 / w if w else 0.0
+    counts = {}
+    for f in findings:
+        counts[f.rule] = counts.get(f.rule, 0) + 1
+    row = {
+        "path": doc.path, "surface": doc.surface, "words": w, "sentences": len(lens),
+        "sent_mean": round(statistics.mean(lens), 1) if lens else 0,
+        "sent_median": statistics.median(lens) if lens else 0,
+        "sent_p90": sorted(lens)[int(0.9 * (len(lens) - 1))] if lens else 0,
+        "sent_max": max(lens) if lens else 0,
+        "over_30": sum(1 for x in lens if x > 30), "over_40": sum(1 for x in lens if x > 40),
+        "semicolons": st["semicolons"], "em_dashes": st["em_dashes"], "dash_dodges": st["dodges"],
+        "so": st["so"], "eg": st["eg"], "ie": st["ie"],
+        "semicolon_pk": round(st["semicolons"] * k, 2), "emdash_pk": round(st["em_dashes"] * k, 2),
+        "so_pk": round(st["so"] * k, 2), "egie_pk": round((st["eg"] + st["ie"]) * k, 2),
+        "bold_spans": st["bold_spans"], "bold_lead_ins": st["bold_lead_ins"],
+        "units": st["units"], "list_items": st["items"],
+        "list_share": round(100.0 * st["items"] / st["units"], 1) if st["units"] else 0,
+        "headings": st["headings"],
+        "comment_lines": doc.comment_lines, "semicolon_lines": len(st["semicolon_lines"]),
+        "long_lines": doc.long_lines,
+        "subject_len": st["subject_len"] if st["subject_len"] is not None else "",
+        "subject_over_72": int(bool(st["subject_len"] and st["subject_len"] > LONG_SUBJECT)),
+        "subject_article": st["subject_article"],
+        "errors": sum(1 for f in findings if f.severity == "error"),
+        "warnings": sum(1 for f in findings if f.severity == "warn"),
+        "_lens": lens,
+    }
+    for rid, *_ in RULES:
+        row["n_" + rid] = counts.get(rid, 0)
+    return row
+
+
+STAT_COLUMNS = ["words", "sentences", "sent_mean", "sent_median", "sent_p90", "sent_max", "over_30",
+                "over_40", "semicolons", "semicolon_pk", "em_dashes", "emdash_pk", "dash_dodges", "so",
+                "so_pk", "eg", "ie", "egie_pk", "bold_spans", "bold_lead_ins", "units", "list_items",
+                "list_share", "headings", "comment_lines", "semicolon_lines", "long_lines",
+                "subject_len", "subject_over_72", "subject_article", "errors", "warnings"] + \
+               ["n_" + r[0] for r in RULES]
+
+
+def total_row(rows):
+    t = {"path": "TOTAL", "surface": ",".join(sorted({r["surface"] for r in rows})), "documents": len(rows)}
+    lens = [x for r in rows for x in r["_lens"]]
+    for c in STAT_COLUMNS:
+        vals = [r[c] for r in rows if isinstance(r[c], (int, float)) and not isinstance(r[c], bool)]
+        t[c] = sum(vals)
+    w = t["words"]
+    k = 1000.0 / w if w else 0.0
+    t["sent_mean"] = round(statistics.mean(lens), 1) if lens else 0
+    t["sent_median"] = statistics.median(lens) if lens else 0
+    t["sent_p90"] = sorted(lens)[int(0.9 * (len(lens) - 1))] if lens else 0
+    t["sent_max"] = max(lens) if lens else 0
+    t["semicolon_pk"] = round(t["semicolons"] * k, 2)
+    t["emdash_pk"] = round(t["em_dashes"] * k, 2)
+    t["so_pk"] = round(t["so"] * k, 2)
+    t["egie_pk"] = round((t["eg"] + t["ie"]) * k, 2)
+    t["list_share"] = round(100.0 * t["list_items"] / t["units"], 1) if t["units"] else 0
+    subj = [r["subject_len"] for r in rows if isinstance(r["subject_len"], int)]
+    t["subject_len"] = round(statistics.mean(subj), 1) if subj else ""
+    for rid, *_ in RULES:
+        t["docs_" + rid] = sum(1 for r in rows if r["n_" + rid])
+    return t
+
+
+def kind_of(path):
+    base = os.path.basename(path)
+    ext = os.path.splitext(base)[1].lower()
+    if base == "CMakeLists.txt":
+        return "source", ".cmake"
+    if ext in SOURCE_C or ext in SOURCE_HASH:
+        return "source", ext
+    if ext in TEX:
+        return "tex", ext
+    if base == "COMMIT_EDITMSG" or base.endswith(".gitmessage"):
+        return "commit", ext
+    return "markdown", ext
+
+
+def infer_surface(path):
+    base = os.path.basename(path)
+    kind, ext = kind_of(path)
+    if kind == "source":
+        return "comment"
+    if kind == "commit":
+        return "commit"
+    if kind == "tex":
+        return "paper"
+    if kind == "markdown" and ext in MARKDOWN:
+        if base in INSTRUCTION_NAMES or any(d in path for d in INSTRUCTION_DIRS):
+            return "instruction"
+    return "note"
+
+
+def build(path, lines, surface, kind, ext, first=1):
+    doc = Document(path, surface)
+    doc.kind = kind
+    if kind == "source":
+        doc.units, meta = comment_units(lines, ext, first)
+        doc.comment_lines, doc.long_lines = meta["comment_lines"], meta["long_lines"]
+        doc.comment_line_set = meta["lines"]
+    elif kind == "tex":
+        doc.units, doc.displays = tex_units(lines, first)
+    elif surface == "commit":
+        doc.units = commit_units(lines, first)
+    else:
+        doc.units, doc.displays = markdown_units(lines, surface, first)
+    return doc
+
+
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def diff_documents(text, surface_opt):
+    docs = []
+    path = None
+    hunks = []
+    cur = None
+    old_left = new_left = 0
+
+    def close_section():
+        nonlocal hunks, cur
+        if cur is not None:
+            hunks.append(cur)
+            cur = None
+        if path and any(h[2] for h in hunks):
+            kind, ext = kind_of(path)
+            surface = surface_opt or infer_surface(path)
+            if not (surface_opt == "comment" and kind != "source"):
+                doc = Document(path, surface)
+                doc.kind = kind
+                for start, lines, added in hunks:
+                    if not added:
+                        continue
+                    d = build(path, lines, surface, kind, ext, start)
+                    for u in d.units:
+                        pieces = [pc for pc in u.pieces if pc[0] in added]
+                        if pieces:
+                            doc.units.append(Unit(u.kind, pieces, u.lines))
+                    doc.displays.extend(x for x in d.displays if x in added)
+                    if kind == "source":
+                        kept = [x for x in d.comment_line_set if x in added]
+                        doc.comment_lines += len(kept)
+                        doc.long_lines += sum(1 for x in kept if len(lines[x - start].rstrip().expandtabs(4))
+                                              > LONG_COMMENT_COLUMNS)
+                docs.append(doc)
+        hunks = []
+
+    for raw in text.split("\n"):
+        if cur is not None and (old_left > 0 or new_left > 0):
+            if raw.startswith("+"):
+                cur[1].append(raw[1:])
+                cur[2].add(cur[0] + len(cur[1]) - 1)
+                new_left -= 1
+                continue
+            if raw.startswith("-"):
+                old_left -= 1
+                continue
+            if raw.startswith(" ") or raw == "":
+                cur[1].append(raw[1:])
+                old_left -= 1
+                new_left -= 1
+                continue
+            if raw.startswith("\\"):
+                continue
+        m = HUNK.match(raw)
+        if m and path is not None:
+            if cur is not None:
+                hunks.append(cur)
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            new_left = int(m.group(3)) if m.group(3) is not None else 1
+            cur = (int(m.group(2)), [], set())
+            continue
+        if raw.startswith("\\"):
+            continue
+        if raw.startswith("diff --git ") or re.match(r"^commit [0-9a-f]{7,}", raw):
+            close_section()
+            path = None
+            continue
+        if raw.startswith("+++ "):
+            close_section()
+            target = raw[4:].strip().split("\t")[0]
+            path = None if target == "/dev/null" else (target[2:] if target.startswith("b/") else target)
+            continue
+    close_section()
+    return docs
+
+
+def walk(path):
+    if os.path.isdir(path):
+        for root, dirs, files in os.walk(path):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")
+                             and not d.startswith("build") and not d.startswith("cmake-build"))
+            for f in sorted(files):
+                ext = os.path.splitext(f)[1].lower()
+                if ext in SOURCE_C or ext in SOURCE_HASH or ext in MARKDOWN or ext in TEX \
+                        or f == "CMakeLists.txt":
+                    yield os.path.join(root, f)
+    else:
+        yield path
+
+
+def read_text(path):
+    if path == "-":
+        data = sys.stdin.buffer.read()
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def documents_for(path, opts):
+    text = read_text(path)
+    if opts.diff:
+        return diff_documents(text, opts.surface)
+    if path == "-":
+        name = "<stdin>"
+        surface = opts.surface or "chat"
+        kind, ext = ("markdown", ".md") if surface != "comment" else ("text", "")
+    else:
+        name = path
+        surface = opts.surface or infer_surface(path)
+        kind, ext = kind_of(path)
+    lines = text.split("\n")
+    if surface == "comment" and kind != "source":
+        d = build(name, lines, "comment", "markdown", ext, 1)
+        d.comment_lines = sum(1 for l in lines if l.strip())
+    else:
+        d = build(name, lines, surface, kind, ext, 1)
+    return [d]
+
+
+class Options:
+    surface = None
+    diff = False
+    total = False
+    fmt = "text"
+    disabled = ()
+    names = None
+
+
+def usage(msg=None):
+    if msg:
+        sys.stderr.write("prose-lint: %s\n" % msg)
+    sys.stderr.write("usage: prose-lint [--surface S] [--diff] [--total] "
+                     "[--format text|tsv|json] [--disable IDS] [--names FILE] [--rules] [PATH ...]\n")
+    return 2
+
+
+def parse(argv):
+    o = Options()
+    paths = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        val = None
+        if a.startswith("--") and "=" in a:
+            a, val = a.split("=", 1)
+
+        def need():
+            nonlocal i
+            if val is not None:
+                return val
+            i += 1
+            if i >= len(argv):
+                raise ValueError("%s needs a value" % a)
+            return argv[i]
+        if a == "--surface":
+            o.surface = need()
+            if o.surface not in SURFACES:
+                raise ValueError("unknown surface %r (use one of %s)" % (o.surface, ", ".join(SURFACES)))
+        elif a == "--diff":
+            o.diff = True
+        elif a == "--total":
+            o.total = True
+        elif a == "--format":
+            o.fmt = need()
+            if o.fmt not in ("text", "tsv", "json"):
+                raise ValueError("unknown format %r" % o.fmt)
+        elif a == "--disable":
+            ids = [x.strip() for x in need().split(",") if x.strip()]
+            bad = [x for x in ids if x not in RULE]
+            if bad:
+                raise ValueError("unknown rule id %s" % ", ".join(bad))
+            o.disabled = tuple(o.disabled) + tuple(ids)
+        elif a == "--names":
+            o.names = need()
+        elif a == "--rules":
+            o.list_rules = True
+        elif a in ("-h", "--help"):
+            o.help = True
+        elif a == "-" or not a.startswith("-"):
+            paths.append(a)
+        else:
+            raise ValueError("unknown option %s" % a)
+        i += 1
+    return o, paths
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        o, paths = parse(argv)
+        if o.names is not None or NAMES_ERROR:
+            configure(read_names(names_path(o.names)))
+    except (ValueError, OSError) as e:
+        return usage(str(e))
+    if getattr(o, "help", False):
+        sys.stdout.write(USAGE)
+        return 0
+    if getattr(o, "list_rules", False):
+        for rid, n, _, msg in RULES:
+            label = n if isinstance(n, str) else "rule %2d" % n
+            sys.stdout.write("%s  %-17s %s\n" % (label, rid, msg))
+        return 0
+    if not paths:
+        if sys.stdin.isatty():
+            return usage("give a path, or pipe text in")
+        paths = ["-"]
+    docs = []
+    for p in paths:
+        if p != "-" and not os.path.exists(p):
+            return usage("no such file: %s" % p)
+        for f in (walk(p) if p != "-" else [p]):
+            docs.extend(documents_for(f, o))
+    findings, rows = [], []
+    for d in docs:
+        f, row = check(d, set(o.disabled))
+        findings.extend(f)
+        rows.append(row)
+    out = sys.stdout
+    if o.fmt == "json":
+        payload = {"findings": [f.as_dict() for f in findings]}
+        if o.total:
+            payload["total"] = {k: v for k, v in total_row(rows).items() if not k.startswith("_")}
+        json.dump(payload, out, indent=1, ensure_ascii=False)
+        out.write("\n")
+    elif o.total:
+        t = total_row(rows)
+        tcols = ["path", "surface"] + STAT_COLUMNS + ["documents"] + ["docs_" + r[0] for r in RULES]
+        out.write("\t".join(tcols) + "\n")
+        out.write("\t".join(str(t.get(c, "")) for c in tcols) + "\n")
+    elif o.fmt == "tsv":
+        out.write("path\tline\trule\tid\tseverity\ttext\tmessage\n")
+        for f in findings:
+            out.write("%s\t%d\t%s\t%s\t%s\t%s\t%s\n" % (f.path, f.line, RULE[f.rule][1], f.rule,
+                                                        f.severity, f.excerpt, f.message))
+    else:
+        for f in findings:
+            out.write(f.text() + "\n")
+    return 1 if any(f.severity == "error" for f in findings) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
