@@ -54,11 +54,10 @@ ANCHOR_COMMIT = "40aa98a"
 ANCHOR_DIR = "02-concepts"
 # pasted chatbot output per references/voice-corpus.md, never voice evidence
 WEDGE_NOTE = 'exterior product (or "wedge product").md'
-# references/voice-corpus.md names 22 imported notes but lists none, while
-# exemplars/concept-notes.md puts the nonempty notes at 5 to 193 body words.
-# at the anchor commit, 34 notes are at or above this threshold. their total
-# matches the about 2,200 anchor words of the grill record, hence the
-# threshold defines the anchor set and the count of 22 is a discrepancy
+# references/voice-corpus.md sets the nonempty threshold at 5 body words,
+# and his notes at the anchor commit run 5 to 193. 34 notes are at or above
+# the threshold, and their total matches the about 2,200 anchor words of
+# the grill record
 ANCHOR_MIN_WORDS = 5
 CONFIRMED_SINCE = "2026-09-26"
 CHECKLIST_FROM = "2026-08-18"
@@ -154,8 +153,8 @@ def first_commit_date(path):
 def anchor_note_names():
     """Returns the nonempty concept note names at the anchor commit, minus the wedge note.
 
-    A note counts as nonempty from ANCHOR_MIN_WORDS body words up, which is
-    the range of exemplars/concept-notes.md.
+    A note counts as nonempty from ANCHOR_MIN_WORDS body words up, per
+    references/voice-corpus.md.
     """
     listing = git(
         VAULT, "-c", "core.quotepath=off", "ls-tree", "-r", "-z", "--name-only",

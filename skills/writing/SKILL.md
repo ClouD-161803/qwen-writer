@@ -36,7 +36,7 @@ These are Claudio's rules for writing. The core rules below apply everywhere and
 | a vault note, a README, a design note, or a Sphinx page | `references/notes.md`, plus `exemplars/concept-notes.md` for a concept note |
 | a code comment, a Doxygen block, or a docstring | `references/comments.md` |
 | any math, in any venue | `references/notation.md` |
-| an explanation in chat, a long chat reply, or a brief for a subagent that will talk to Claudio | `references/chat.md` and `exemplars/chat.md` |
+| an explanation in chat, a long chat reply, or a brief for a subagent that will talk to Claudio | `references/chat.md` |
 | prose or math in a LaTeX paper | `references/papers.md`, plus `references/notation.md` for the symbols |
 | an acronym or tool name you are unsure may stay bare | `references/vocabulary.md` |
 
