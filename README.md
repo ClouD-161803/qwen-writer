@@ -18,7 +18,7 @@ I believe humans should write prose meant to be read by other humans by hand. I 
 
 I also tend to write out my AGENTS.md files by hand, in hope they will positively influence the writing style of my agents (or at least not make it worse). I have also [banned code comments](https://x.com/poteto/status/2110149626133438732) across all of my repositories.
 
-However, as projects scale, there is an increasing number of text that is required in unexpected places, such as UI readouts, various AI-facing markdown files, docstrings, PR bodies, issue bodies, _et cetera_.
+However, as projects scale, there is an increasing amount of text that is required in unexpected places, such as UI readouts, various AI-facing markdown files, docstrings, PR bodies, issue bodies, _et cetera_.
 
 It is not realistic to expect a single human to keep writing all of this by hand. And if you think it _is_ realistic, you are likely not shipping enough code.
 
