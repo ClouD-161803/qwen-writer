@@ -20,7 +20,7 @@ I also tend to write out my AGENTS.md files by hand, in hope they will positivel
 
 However, as projects scale, there is an increasing amount of text that is required in unexpected places, such as UI readouts, various AI-facing markdown files, docstrings, PR bodies, issue bodies, _et cetera_.
 
-It is not realistic to expect a single human to keep writing all of this by hand. And if you think it _is_ realistic, you are likely not shipping enough code.
+It is not realistic to expect a single human to keep writing all of this by hand.
 
 I have tried to let frontier models draft this prose, and found myself constantly deleting and rewriting everything from scratch. That means I spent more time on the task than if I had written it myself in the first place.
 
