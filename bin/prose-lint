@@ -39,6 +39,12 @@ Options:
                       ticket    a ticket id, which counts as a thing
                       thing     a project name, which counts as a thing
 
+A design note, a Markdown file named *-design-note.md, has at most 200 words of body, or the
+integer of a "cap:" key in its frontmatter. The body is the file without the frontmatter, the
+"> [!robot]" banner line, and the first "# " title line, and a word is a whitespace-separated
+token. A note over its cap is a warning, and a diff is never measured. A Markdown file in a
+folder named grills is a verbatim record of questions and answers and is not checked at all.
+
 Measuring the comments of a source tree takes one command, e.g.
   prose-lint --surface comment --total --format tsv src/
 and measuring the comment lines added over a period takes a git log piped in, e.g.
@@ -50,6 +56,10 @@ Standard library only, so the system python3 (3.9) runs it.
 PH = "\u2400"
 
 PAPERS = "papers card"
+DESIGN = "design notes"
+DESIGN_NOTE_SUFFIX = "-design-note.md"
+DESIGN_NOTE_CAP = 200
+GRILLS = "grills"
 
 RULES = [
     ("semicolon", 10, "never a semicolon",
@@ -113,6 +123,9 @@ RULES = [
     ("heading-case", PAPERS, "at most four words",
      "keep a section title to at most four words, with only the first word capitalized "
      "(\"Problem formulation\")"),
+    ("design-note-cap", DESIGN, "at most 200 words of body",
+     "cut the body to the decisions a later session needs, or record a granted limit as \"cap: N\" "
+     "in the frontmatter"),
 ]
 RULE = {r[0]: r for r in RULES}
 
@@ -1575,6 +1588,33 @@ class Document:
         self.comment_lines = 0
         self.long_lines = 0
         self.kind = None
+        self.lines = None
+
+
+def grill_record(path):
+    return kind_of(path)[0] == "markdown" and GRILLS in path.replace("\\", "/").split("/")[:-1]
+
+
+def design_note_body(lines):
+    cap, start = DESIGN_NOTE_CAP, 0
+    if lines and lines[0].strip() == "---":
+        end = next((j for j in range(1, len(lines)) if lines[j].strip() in ("---", "...")), None)
+        if end is not None:
+            start = end + 1
+            for line in lines[1:end]:
+                m = re.match(r"cap:\s*(\d+)\s*$", line)
+                if m:
+                    cap = int(m.group(1))
+    banner = title = False
+    count = 0
+    for line in lines[start:]:
+        if not banner and line.lstrip().startswith("> [!robot]"):
+            banner = True
+        elif not title and line.startswith("# "):
+            title = True
+        else:
+            count += len(line.split())
+    return count, cap
 
 
 def check(doc, disabled):
@@ -1864,6 +1904,14 @@ def check(doc, disabled):
             '"such as", "for example", or "for instance" appears %d times and e.g. never. %s' % (
                 len(st["example_phrases"]), sentence_case(RULE["eg-ie-rate"][3])))
 
+    if doc.lines is not None and doc.kind == "markdown" and doc.path.endswith(DESIGN_NOTE_SUFFIX) \
+            and on("design-note-cap"):
+        count, cap = design_note_body(doc.lines)
+        if count > cap:
+            findings.append(Finding(doc.path, 1, "design-note-cap", "warn", "",
+                                    "%d words of body, above the cap of %d. %s" % (
+                                        count, cap, sentence_case(RULE["design-note-cap"][3]))))
+
     findings.sort(key=lambda f: (f.line, rule_order(f.rule)))
     return findings, summarize(doc, st, findings)
 
@@ -2019,7 +2067,7 @@ def diff_documents(text, surface_opt):
         if cur is not None:
             hunks.append(cur)
             cur = None
-        if path and any(h[2] for h in hunks):
+        if path and any(h[2] for h in hunks) and not grill_record(path):
             kind, ext = kind_of(path)
             surface = surface_opt or infer_surface(path)
             if not (surface_opt == "comment" and kind != "source"):
@@ -2114,6 +2162,8 @@ def documents_for(path, opts):
         surface = opts.surface or "chat"
         kind, ext = ("markdown", ".md") if surface != "comment" else ("text", "")
     else:
+        if grill_record(path):
+            return []
         name = path
         surface = opts.surface or infer_surface(path)
         kind, ext = kind_of(path)
@@ -2123,6 +2173,7 @@ def documents_for(path, opts):
         d.comment_lines = sum(1 for l in lines if l.strip())
     else:
         d = build(name, lines, surface, kind, ext, 1)
+    d.lines = lines
     return [d]
 
 

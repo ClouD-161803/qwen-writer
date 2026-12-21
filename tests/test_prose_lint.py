@@ -564,6 +564,75 @@ class ExemptionTests(unittest.TestCase):
         self.assertIn("sentence-length", ids(text, surface="instruction"))
 
 
+def design_note(body_words, cap=None):
+    front = "---\ntype: plan\n" + ("cap: %d\n" % cap if cap else "") + "ai: note\n---\n"
+    return (front + "> [!robot] \U0001F916 Written by an agent \U0001F916\n\n# A title of five words\n\n"
+            + " ".join("word." if k % 10 == 9 else "word" for k in range(body_words)) + "\n")
+
+
+class DesignNoteTests(unittest.TestCase):
+    def lint_file(self, name, text, *args):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, name)
+            path.write_text(text, encoding="utf-8")
+            return run(list(args) + [str(path)])
+
+    def test_body_over_the_cap_is_a_warning(self):
+        code, out, _ = self.lint_file("ABC-1-design-note.md", design_note(201))
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"ABC-1-design-note\.md:1: warn: design notes \(design-note-cap\): "
+                              r"201 words of body, above the cap of 200\. ")
+
+    def test_frontmatter_banner_and_title_are_not_body(self):
+        self.assertNotIn("design-note-cap", self.lint_file("x-design-note.md", design_note(200))[1])
+
+    def test_cap_in_the_frontmatter_replaces_200(self):
+        self.assertNotIn("design-note-cap", self.lint_file("x-design-note.md", design_note(300, cap=300))[1])
+        self.assertIn("301 words of body, above the cap of 300",
+                      self.lint_file("x-design-note.md", design_note(301, cap=300))[1])
+
+    def test_only_design_notes_are_capped(self):
+        self.assertNotIn("design-note-cap", self.lint_file("x-notes.md", design_note(500))[1])
+
+    def test_a_diff_is_never_capped(self):
+        added = design_note(300).rstrip("\n").split("\n")
+        diff = ("diff --git a/x-design-note.md b/x-design-note.md\n--- /dev/null\n+++ b/x-design-note.md\n"
+                "@@ -0,0 +1,%d @@\n" % len(added)) + "".join("+" + l + "\n" for l in added)
+        self.assertNotIn("design-note-cap", run(["--diff", "-"], diff)[1])
+
+    def test_json_and_disable(self):
+        code, out, _ = self.lint_file("x-design-note.md", design_note(250), "--format", "json")
+        self.assertEqual([(f["id"], f["rule"], f["severity"]) for f in json.loads(out)["findings"]],
+                         [("design-note-cap", "design notes", "warn")])
+        self.assertEqual(self.lint_file("x-design-note.md", design_note(250), "--disable", "design-note-cap")[1], "")
+
+
+class GrillRecordTests(unittest.TestCase):
+    RECORD = "# grill-me: a record\n\nThe answer was verbatim; with a semicolon \u2014 and a dash.\n"
+
+    def test_a_record_in_a_grills_folder_is_not_linted(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "grills").mkdir()
+            Path(d, "grills", "ABC-1.md").write_text(self.RECORD, encoding="utf-8")
+            Path(d, "note.md").write_text(self.RECORD, encoding="utf-8")
+            self.assertEqual(run([str(Path(d, "grills", "ABC-1.md"))]), (0, "", ""))
+            out = run([d])[1]
+            self.assertIn("note.md", out)
+            self.assertNotIn("grills", out)
+
+    def test_a_diff_of_a_record_is_not_linted(self):
+        diff = ("diff --git a/p/grills/ABC-1.md b/p/grills/ABC-1.md\n--- /dev/null\n+++ b/p/grills/ABC-1.md\n"
+                "@@ -0,0 +1,3 @@\n") + "".join("+" + l + "\n" for l in self.RECORD.rstrip("\n").split("\n"))
+        self.assertEqual(run(["--diff", "-"], diff)[:2], (0, ""))
+        self.assertIn("semicolon", run(["--diff", "-"], diff.replace("grills", "notes"))[1])
+
+    def test_a_folder_named_like_grills_is_linted(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "grills-old").mkdir()
+            Path(d, "grills-old", "a.md").write_text(self.RECORD, encoding="utf-8")
+            self.assertIn("semicolon", run([d])[1])
+
+
 class CommentTests(unittest.TestCase):
     def test_cpp_line_and_block_comments(self):
         src = ("int x = 1; // the step fails; it retries\n"
@@ -783,6 +852,7 @@ class RuleNumberTests(unittest.TestCase):
         text = WRITING_RULES.read_text(encoding="utf-8")
         rules = dict((int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (.*)$", text, re.M))
         rules[PL.PAPERS] = PAPERS_CARD.read_text(encoding="utf-8")
+        rules[PL.DESIGN] = PL.USAGE
         wrong = [(rid, n, phrase) for rid, n, phrase, _ in PL.RULES if phrase not in rules.get(n, "")]
         self.assertEqual(wrong, [], "rule numbers to update in bin/prose-lint")
 
