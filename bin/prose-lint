@@ -1128,7 +1128,7 @@ supersede encode bind bring provide drive mirror supply hide bundle lack reach t
 demand enter stand come go move stay remain belong depend forbid cost pause adopt reserve assume argue opt
 claim note follow think prefer believe care insist try choose agree permit understand remember forget
 notice promise hope worry intend consider trust tolerate accept reject dislike hate""".split())
-WEAK_VERBS = set("have contain include give make take get open appear count point show cite edit replace turn "
+WEAK_VERBS = set("include give make take get open appear count point show cite edit replace turn "
                  "merge catch call".split())
 NOT_NOUN_FREE = WEAK_VERBS | {"allow", "keep", "go", "stay"}
 NOUN_LIKE = set("list name report need gain mention target claim note count edit cite link lead point "
@@ -1334,6 +1334,9 @@ def code_span(u, offset):
 
 def tail_reading(m, s, plural):
     lemma = verb_reading(m.group(3), m.group(2), s[m.end(3):], plural)
+    if lemma == "provide" and (m.group(2) or "").lower() in ("does", "do", "did") \
+            and s[m.end(2):m.start(3)].strip().lower() == "not":
+        return None, m.end(3)
     if lemma or not m.group(2) or not OBJECT_NEXT.match(s[m.end(2):]):
         return lemma, m.end(3)
     return verb_reading(m.group(2), None, s[m.end(2):], plural), m.end(2)

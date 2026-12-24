@@ -334,6 +334,20 @@ class RuleTests(unittest.TestCase):
         for s in quiet:
             self.assertNotIn("thing-subject", ids(s), s)
 
+    def test_thing_subject_accepts_have_and_contain(self):
+        for s in ("The branch has the try block.", "The README of the folder has the details.",
+                  "188 has its own port.", "ABC-188 has its own port.",
+                  "The first integral of the table has the factor sigma.",
+                  "The setting had a default.", "The folders contain a copy.", "The file contained the key.",
+                  "The module does not have a test.", "The files did not contain the key.",
+                  "The class does not provide a Hessian.", "The settings do not provide a default.",
+                  "The library did not provide a solver.", "It does not provide a Hessian."):
+            self.assertNotIn("thing-subject", ids(s), s)
+        for s in ("The documentation says that the step is fixed.", "A lambda needs a capture.",
+                  "The branch has gained a test.", "The class provides a Hessian.",
+                  "The setting does not supply a default."):
+            self.assertIn("thing-subject", ids(s), s)
+
     def test_thing_possessive(self):
         for s in ("The agent placed 573's branch inside the template.", "ABC-541's tests pass.",
                   "AC's loop is fixed.", "acme-core's loop is fixed.", "The loop is `AdaptiveRK`'s.", "The paper's prose is plain."):
