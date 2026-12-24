@@ -1871,7 +1871,7 @@ def check(doc, disabled):
                 if 50 <= max(inner) <= 120 and min(inner) >= 0.75 * max(inner) \
                         and sum(1 for e in ends if e not in ".!?:") >= len(ends) / 2.0:
                     first = run[0].pieces[0][0]
-                    findings.append(Finding(doc.path, first, "hard-wrap", "warn", "",
+                    findings.append(Finding(doc.path, first, "hard-wrap", "error", "",
                                             "%d lines wrapped at about %d columns. %s" % (
                                                 len(lens), max(inner), sentence_case(RULE["hard-wrap"][3]))))
 

@@ -223,7 +223,8 @@ class RuleTests(unittest.TestCase):
                 "error estimate of the step to the controller, which compares it against\n"
                 "the tolerance and either accepts the step or shrinks it before a retry\n"
                 "of the same step from the same state.")
-        self.assertIn("hard-wrap", ids(para, surface="note"))
+        for surface in ("note", "instruction"):
+            self.assertIn(("hard-wrap", "error", 1), lint(para, surface=surface))
         self.assertNotIn("hard-wrap", ids(para.replace("\n", " "), surface="note"))
         journal = "add a test\nfix the crash in the continuation corrector when the step fails\nmove demo\nbump pin"
         self.assertNotIn("hard-wrap", ids(journal, surface="note"))
