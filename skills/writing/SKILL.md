@@ -42,7 +42,7 @@ These are Claudio's rules for writing. The core rules below apply everywhere and
 
 The cards for private surfaces, such as the code of a project under a restrictive license or the corpus of Claudio's own texts, are not in this skill. If a private writing skill is listed in your instruction file, read the matching card of its table as well.
 
-A card has not been written yet for commit messages, briefs, and instruction files. Follow the core rules and the skill for each surface (`commit-sequence`, `context-handoff`). Before handing over a skill, a tier, or an agent definition, run `bin/prose-lint --surface instruction` of the qwen-writer repository on it and fix every hit, since lint hits are not shown at write time.
+A card has not been written yet for commit messages, briefs, and instruction files. Follow the core rules and the skill for each surface (`commit-sequence`). Before handing over a skill, a tier, or an agent definition, run `bin/prose-lint --surface instruction` of the qwen-writer repository on it and fix every hit, since lint hits are not shown at write time.
 
 ## Drafting with qwen-writer
 
