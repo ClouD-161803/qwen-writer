@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parent.parent
 CORPUS = REPO / "corpus" / "inventory"
 PROSE_LINT = Path(__file__).resolve().parent / "prose-lint"
 
-TYCHO_PROPOSAL = Path("/Users/claudiovestini/git/tycho/report/proposal.tex")
+TYCHO_PROPOSAL = Path.home() / "git/overleaf/tycho/proposal.tex"
 DYKSTRA_SECTIONS = Path(
     "/Users/claudiovestini/git/dykstra/materials/preprint-version/"
     "67115023c77809a3dba049d2/Latex/Current Version/Sections"

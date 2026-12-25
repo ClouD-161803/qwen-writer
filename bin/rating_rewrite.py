@@ -35,7 +35,7 @@ from build_dataset import REWRITE_TASKS, rules_text
 from rating_run import chat
 
 REPO = Path(__file__).resolve().parent.parent
-PAPER_REPO = "/Users/claudiovestini/git/pinn/orf570-paper"
+PAPER_REPO = str(Path.home() / "git/overleaf/orf570")
 PAPER_BEFORE = "f82c388:paper.tex"
 PROSE_LINT = str(Path(__file__).resolve().parent / "prose-lint")
 TASKS = REPO / "corpus" / "rewrite-tasks.json"
