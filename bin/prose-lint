@@ -42,8 +42,16 @@ Options:
 A design note, a Markdown file named *-design-note.md, has at most 200 words of body, or the
 integer of a "cap:" key in its frontmatter. The body is the file without the frontmatter, the
 "> [!robot]" banner line, and the first "# " title line, and a word is a whitespace-separated
-token. A note over its cap is a warning, and a diff is never measured. A Markdown file in a
+token, with an open task box "[ ]" counted as one. A note over its cap is a warning, and a diff is never measured. A Markdown file in a
 folder named grills is a verbatim record of questions and answers and is not checked at all.
+
+A meeting note, a Markdown file in a folder named meetings with "type: meeting" in its
+frontmatter, has at most 300 words of body, counted in the same way, or the integer of "cap:"
+when the user granted a longer note. A note over its cap is a warning. With --diff, a note is
+measured only in a diff of one hunk that starts at its first line, as a write hook builds it with
+full context. There it is an error when the note is over its cap after the change and has more
+words of body than it had as a meeting note before, hence a note that was already too long may be
+edited but may not grow.
 
 Measuring the comments of a source tree takes one command, e.g.
   prose-lint --surface comment --total --format tsv src/
@@ -60,6 +68,9 @@ DESIGN = "design notes"
 DESIGN_NOTE_SUFFIX = "-design-note.md"
 DESIGN_NOTE_CAP = 200
 GRILLS = "grills"
+MEETING = "meeting notes"
+MEETINGS = "meetings"
+MEETING_NOTE_CAP = 300
 
 RULES = [
     ("semicolon", 10, "never a semicolon",
@@ -126,6 +137,10 @@ RULES = [
     ("design-note-cap", DESIGN, "at most 200 words of body",
      "cut the body to the decisions a later session needs, or record a granted limit as \"cap: N\" "
      "in the frontmatter"),
+    ("meeting-note-cap", MEETING, "at most 300 words of body",
+     "keep the decisions, the actions with an owner and a date, and a few lines of context, link the "
+     "background instead of copying it, or, only when the user granted a longer note, record the limit as "
+     "\"cap: N\" in the frontmatter"),
 ]
 RULE = {r[0]: r for r in RULES}
 
@@ -1592,14 +1607,21 @@ class Document:
         self.long_lines = 0
         self.kind = None
         self.lines = None
+        self.before = None
+        self.after = None
+        self.first_added = 1
 
 
 def grill_record(path):
     return kind_of(path)[0] == "markdown" and GRILLS in path.replace("\\", "/").split("/")[:-1]
 
 
-def design_note_body(lines):
-    cap, start = DESIGN_NOTE_CAP, 0
+def meeting_note(path):
+    return kind_of(path)[0] == "markdown" and MEETINGS in path.replace("\\", "/").split("/")[:-1]
+
+
+def capped_body(lines, cap):
+    start, kind = 0, None
     if lines and lines[0].strip() == "---":
         end = next((j for j in range(1, len(lines)) if lines[j].strip() in ("---", "...")), None)
         if end is not None:
@@ -1608,6 +1630,9 @@ def design_note_body(lines):
                 m = re.match(r"cap:\s*(\d+)\s*$", line)
                 if m:
                     cap = int(m.group(1))
+                m = re.match(r"type:\s*(\S+)\s*$", line)
+                if m:
+                    kind = m.group(1).strip("\"'")
     banner = title = False
     count = 0
     for line in lines[start:]:
@@ -1616,8 +1641,8 @@ def design_note_body(lines):
         elif not title and line.startswith("# "):
             title = True
         else:
-            count += len(line.split())
-    return count, cap
+            count += len(line.replace("[ ]", "[x]").split())
+    return count, cap, kind
 
 
 def check(doc, disabled):
@@ -1909,11 +1934,24 @@ def check(doc, disabled):
 
     if doc.lines is not None and doc.kind == "markdown" and doc.path.endswith(DESIGN_NOTE_SUFFIX) \
             and on("design-note-cap"):
-        count, cap = design_note_body(doc.lines)
+        count, cap, _ = capped_body(doc.lines, DESIGN_NOTE_CAP)
         if count > cap:
             findings.append(Finding(doc.path, 1, "design-note-cap", "warn", "",
                                     "%d words of body, above the cap of %d. %s" % (
                                         count, cap, sentence_case(RULE["design-note-cap"][3]))))
+    after = doc.lines if doc.lines is not None else doc.after
+    if after is not None and on("meeting-note-cap") and meeting_note(doc.path):
+        count, cap, kind = capped_body(after, MEETING_NOTE_CAP)
+        was, _, old = capped_body(doc.before or [], MEETING_NOTE_CAP)
+        was = was if old == "meeting" else 0
+        if kind == "meeting" and count > cap and (doc.lines is not None or count > was):
+            advice = sentence_case(RULE["meeting-note-cap"][3])
+            if was > cap:
+                advice = "%d before this change. Remove as many words as you add, since a note above its cap may " \
+                         "be edited but may not grow" % was
+            findings.append(Finding(doc.path, doc.first_added, "meeting-note-cap",
+                                    "warn" if doc.lines is not None else "error", "",
+                                    "%d words of body, above the cap of %d. %s" % (count, cap, advice)))
 
     findings.sort(key=lambda f: (f.line, rule_order(f.rule)))
     return findings, summarize(doc, st, findings)
@@ -2076,7 +2114,11 @@ def diff_documents(text, surface_opt):
             if not (surface_opt == "comment" and kind != "source"):
                 doc = Document(path, surface)
                 doc.kind = kind
-                for start, lines, added in hunks:
+                if len(hunks) == 1 and hunks[0][0] == 1:
+                    doc.before = [l for h in hunks for l in h[3]]
+                    doc.after = [l for h in hunks for l in h[1]]
+                    doc.first_added = min(x for h in hunks for x in h[2])
+                for start, lines, added, _ in hunks:
                     if not added:
                         continue
                     d = build(path, lines, surface, kind, ext, start)
@@ -2101,10 +2143,12 @@ def diff_documents(text, surface_opt):
                 new_left -= 1
                 continue
             if raw.startswith("-"):
+                cur[3].append(raw[1:])
                 old_left -= 1
                 continue
             if raw.startswith(" ") or raw == "":
                 cur[1].append(raw[1:])
+                cur[3].append(raw[1:])
                 old_left -= 1
                 new_left -= 1
                 continue
@@ -2116,7 +2160,7 @@ def diff_documents(text, surface_opt):
                 hunks.append(cur)
             old_left = int(m.group(1)) if m.group(1) is not None else 1
             new_left = int(m.group(3)) if m.group(3) is not None else 1
-            cur = (int(m.group(2)), [], set())
+            cur = (int(m.group(2)), [], set(), [])
             continue
         if raw.startswith("\\"):
             continue
