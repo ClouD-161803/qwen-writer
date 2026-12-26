@@ -1,4 +1,5 @@
 import atexit
+import difflib
 import importlib.machinery
 import importlib.util
 import json
@@ -621,6 +622,128 @@ class DesignNoteTests(unittest.TestCase):
                          [("design-note-cap", "design notes", "warn")])
         self.assertEqual(self.lint_file("x-design-note.md", design_note(250), "--disable", "design-note-cap")[1], "")
 
+def meeting_note(body_words, cap=None, kind="meeting"):
+    front = "---\n" + ("type: %s\n" % kind if kind else "") + ("cap: %d\n" % cap if cap else "") + "status: held\n---\n"
+    return (front + "\n## Notes\n\n"
+            + " ".join("word." if k % 10 == 9 else "word" for k in range(body_words - 2)) + "\n")
+
+
+def whole_diff(path, before, after):
+    a, b = before.split("\n"), after.split("\n")
+    return "\n".join(difflib.unified_diff(a, b, "a/" + path, "b/" + path, n=max(len(a), len(b)), lineterm="")) + "\n"
+
+
+class MeetingNoteTests(unittest.TestCase):
+    CAP = getattr(PL, "MEETING_NOTE_CAP", None)
+    PATH = "calendar/meetings/2026-01-05 Release with Ada.md"
+
+    def lint_file(self, name, text, *args):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            return run(list(args) + [str(path)])
+
+    def lint_write(self, before, after, path=PATH):
+        return run(["--diff", "-"], whole_diff(path, before, after))
+
+    def test_body_over_the_cap_is_a_warning_in_a_file(self):
+        code, out, _ = self.lint_file("meetings/a.md", meeting_note(self.CAP + 1))
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"meetings/a\.md:1: warn: meeting notes \(meeting-note-cap\): "
+                              r"%d words of body, above the cap of %d\. " % (self.CAP + 1, self.CAP))
+        self.assertNotIn("meeting-note-cap", self.lint_file("meetings/a.md", meeting_note(self.CAP))[1])
+
+    def test_cap_in_the_frontmatter_replaces_the_default(self):
+        over = self.CAP + 100
+        self.assertNotIn("meeting-note-cap", self.lint_file("meetings/a.md", meeting_note(over, cap=over))[1])
+        self.assertIn("%d words of body, above the cap of %d" % (over + 1, over),
+                      self.lint_file("meetings/a.md", meeting_note(over + 1, cap=over))[1])
+
+    def test_only_meeting_notes_are_capped(self):
+        long = self.CAP * 3
+        self.assertNotIn("meeting-note-cap", self.lint_file("notes/a.md", meeting_note(long))[1])
+        self.assertNotIn("meeting-note-cap",
+                         self.lint_file("meetings/a (packet).md", meeting_note(long, kind="meeting-supplement"))[1])
+        self.assertNotIn("meeting-note-cap", self.lint_file("meetings/a.md", meeting_note(long, kind=None))[1])
+        self.assertIn("meeting-note-cap", self.lint_file("meetings/2026/a.md", meeting_note(long))[1])
+
+    def test_a_new_note_over_the_cap_is_an_error_in_a_diff(self):
+        code, out, _ = self.lint_write("", meeting_note(self.CAP + 1))
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"with Ada\.md:1: error: meeting notes \(meeting-note-cap\): "
+                              r"%d words of body, above the cap of %d\. " % (self.CAP + 1, self.CAP))
+        self.assertEqual(self.lint_write("", meeting_note(self.CAP))[:2], (0, ""))
+
+    def test_a_note_may_not_grow_past_its_cap(self):
+        before = meeting_note(self.CAP - 6)
+        self.assertEqual(self.lint_write(before, before + "\n## Actions\n\n- Ada sends it.\n")[:2], (0, ""))
+        code, out, _ = self.lint_write(before, before + "\n## Actions\n\n- Ada sends the release by Friday.\n")
+        self.assertEqual(code, 1)
+        line = len(before.split("\n")) + 1
+        self.assertRegex(out, r"with Ada\.md:%d: error: meeting notes \(meeting-note-cap\): %d words of body, above "
+                              r"the cap of %d\. Keep the decisions, the actions with an owner" % (line, self.CAP + 3, self.CAP))
+
+    def test_a_note_over_its_cap_is_held_and_not_rewritten(self):
+        old = meeting_note(self.CAP * 5)
+        self.assertEqual(self.lint_write(old, old.replace("status: held", "status: done"))[:2], (0, ""))
+        self.assertEqual(self.lint_write(old, old.replace("## Notes", "## Outcome"))[:2], (0, ""))
+        self.assertEqual(self.lint_write(old, old.replace("word word word.", "word.", 1))[:2], (0, ""))
+        code, out, _ = self.lint_write(old, old + "\n- Ada sends it.\n")
+        self.assertEqual(code, 1)
+        self.assertIn("(meeting-note-cap): %d words of body, above the cap of %d. %d before this change. Remove as many "
+                      "words as you add" % (self.CAP * 5 + 4, self.CAP, self.CAP * 5), out)
+
+    def test_a_granted_cap_and_a_supplement_pass_in_a_diff(self):
+        over = self.CAP * 2
+        self.assertEqual(self.lint_write("", meeting_note(over, cap=over))[:2], (0, ""))
+        self.assertEqual(self.lint_write("", meeting_note(over, kind="meeting-supplement"))[:2], (0, ""))
+        self.assertEqual(self.lint_write("", meeting_note(over), path="notes/a.md")[:2], (0, ""))
+        appended = "\n".join(meeting_note(over).split("\n")[4:])
+        self.assertEqual(self.lint_write("", appended)[:2], (0, ""))
+
+    def test_a_diff_without_the_first_line_is_not_measured(self):
+        added = ["---", "type: meeting", "---"] + ["word"] * (self.CAP + 50)
+        head = "diff --git a/meetings/a.md b/meetings/a.md\n--- a/meetings/a.md\n+++ b/meetings/a.md\n"
+        body = "".join("+" + l + "\n" for l in added)
+        self.assertNotIn("meeting-note-cap", run(["--diff", "-"], head + "@@ -40,0 +41,%d @@\n" % len(added) + body)[1])
+        self.assertIn("meeting-note-cap", run(["--diff", "-"], head + "@@ -0,0 +1,%d @@\n" % len(added) + body)[1])
+
+    def test_a_diff_of_several_hunks_is_not_measured(self):
+        lines = ["---", "status: upcoming", "a: 1", "b: 2", "cap: %d" % (self.CAP * 3), "c: 3", "d: 4", "type: meeting",
+                 "---", "## Agenda", "", " ".join(["word"] * (self.CAP * 2))]
+        before = "\n".join(lines)
+        after = before.replace("status: upcoming", "status: done").replace("## Agenda", "## Agenda and outcome")
+        diff = "\n".join(difflib.unified_diff(before.split("\n"), after.split("\n"), "a/meetings/a.md", "b/meetings/a.md",
+                                             n=2, lineterm="")) + "\n"
+        self.assertEqual((diff.count("\n@@ "), "cap:" in diff, "\n@@ -1," in diff), (2, False, True))
+        self.assertEqual(run(["--diff", "-"], diff)[:2], (0, ""))
+
+    def test_a_type_added_to_a_long_body_is_an_error(self):
+        note = meeting_note(self.CAP * 2)
+        body = "\n".join(note.split("\n")[4:])
+        for before in (body, note.replace("type: meeting", "type: meeting-supplement"), note.replace("type: meeting\n", "")):
+            code, out, _ = self.lint_write(before, note)
+            self.assertEqual(code, 1, before[:40])
+            self.assertIn("meeting-note-cap", out)
+        self.assertIn("meeting-note-cap", self.lint_write("", note.replace("type: meeting", 'type: "meeting"'))[1])
+
+    def test_a_task_box_is_one_word_ticked_or_open(self):
+        old = meeting_note(self.CAP * 2) + "\n- [x] Ada sends it.\n"
+        self.assertEqual(self.lint_write(old, old.replace("[x]", "[ ]"))[:2], (0, ""))
+        self.assertEqual(self.lint_write(old.replace("[x]", "[ ]"), old)[:2], (0, ""))
+
+    def test_the_cap_is_the_one_of_the_usage(self):
+        self.assertIn("at most %d words of body" % self.CAP, PL.RULE["meeting-note-cap"][2])
+
+    def test_json_and_disable(self):
+        code, out, _ = self.lint_file("meetings/a.md", meeting_note(self.CAP + 50), "--format", "json")
+        self.assertEqual([(f["id"], f["rule"], f["severity"]) for f in json.loads(out)["findings"]],
+                         [("meeting-note-cap", "meeting notes", "warn")])
+        self.assertEqual(self.lint_file("meetings/a.md", meeting_note(self.CAP + 50), "--disable", "meeting-note-cap")[1], "")
+        diff = whole_diff(self.PATH, "", meeting_note(self.CAP + 50))
+        self.assertEqual(run(["--diff", "--disable", "meeting-note-cap", "-"], diff)[:2], (0, ""))
+
 
 class GrillRecordTests(unittest.TestCase):
     RECORD = "# grill-me: a record\n\nThe answer was verbatim; with a semicolon \u2014 and a dash.\n"
@@ -867,7 +990,7 @@ class RuleNumberTests(unittest.TestCase):
         text = WRITING_RULES.read_text(encoding="utf-8")
         rules = dict((int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (.*)$", text, re.M))
         rules[PL.PAPERS] = PAPERS_CARD.read_text(encoding="utf-8")
-        rules[PL.DESIGN] = PL.USAGE
+        rules[PL.DESIGN] = rules[PL.MEETING] = PL.USAGE
         wrong = [(rid, n, phrase) for rid, n, phrase, _ in PL.RULES if phrase not in rules.get(n, "")]
         self.assertEqual(wrong, [], "rule numbers to update in bin/prose-lint")
 
