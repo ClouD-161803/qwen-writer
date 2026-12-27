@@ -1,7 +1,9 @@
 import atexit
+import contextlib
 import difflib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "bin/prose-lint"
@@ -56,9 +59,24 @@ def stats(text, surface="note", path="t.md"):
     return PL.check(doc, set())[1]
 
 
+CODE = compile(SCRIPT.read_bytes(), str(SCRIPT), "exec")
+
+
 def run(args, stdin="", env=None):
-    p = subprocess.run([sys.executable, str(SCRIPT)] + args, input=stdin, capture_output=True,
-                       text=True, env=dict(os.environ, **(env or {})))
+    """Run the script as a program in this process, since the start of an interpreter takes seconds on a busy machine."""
+    out, err, code = io.StringIO(), io.StringIO(), 0
+    with mock.patch.dict(os.environ, env or {}), mock.patch.object(sys, "argv", [str(SCRIPT)] + args), \
+            mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin.encode("utf-8")), encoding="utf-8")), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            exec(CODE, {"__name__": "__main__", "__file__": str(SCRIPT)})
+        except SystemExit as e:
+            code = e.code or 0
+    return code, out.getvalue(), err.getvalue()
+
+
+def run_process(args, stdin):
+    p = subprocess.run([sys.executable, str(SCRIPT)] + args, input=stdin, capture_output=True, text=True)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -870,7 +888,8 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(PL.infer_surface("/x/paper.tex"), "paper")
 
     def test_stdin_is_chat_and_exit_codes(self):
-        code, out, _ = run(["-"], "The build passes; the test fails.\n")
+        code, out, err = run_process(["-"], "The build passes; the test fails.\n")
+        self.assertEqual((code, out, err), run(["-"], "The build passes; the test fails.\n"))
         self.assertEqual(code, 1)
         self.assertRegex(out, r'^<stdin>:1: error: rule 10 \(semicolon\) ".*": ')
         self.assertEqual(run(["-"], "The build passes.\n")[0], 0)
