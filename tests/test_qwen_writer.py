@@ -50,7 +50,7 @@ class QwenWriterTests(unittest.TestCase):
         self.server.fail_chat = False
         self.port = self.server.server_address[1]
         self.host = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
         self.thread.start()
         self.tmp = tempfile.TemporaryDirectory()
         self.rules = Path(self.tmp.name) / "WRITING.md"
