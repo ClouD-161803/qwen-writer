@@ -2,8 +2,7 @@
 
 Good models suck at writing.
 
-I conjecture this is due to the amount of fine-tuning that gets hammered into their weights to make them good at code.  
-I have invested a disgusting amount of time into trying to fight against this on the frontier models I use in my day to day work.
+I conjecture this is due to the amount of fine-tuning that gets hammered into their weights to make them good at code. I have invested a disgusting amount of time into trying to fight against this on the frontier models I use in my day to day work.
 
 I have failed. And I think this is a loosing battle.
 
