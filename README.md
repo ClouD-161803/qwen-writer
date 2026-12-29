@@ -17,7 +17,7 @@ I believe humans should write prose meant to be read by other humans by hand.
 
 I hope it is clear this is my practice, too. I also tend to write out most of my AGENTS.md files by hand, in hope they will positively influence the writing style of my agents (or at least not make it worse). I have also [banned code comments](https://x.com/poteto/status/2110149626133438732) across all of my repositories.
 
-However, as projects scale, it would be nice to at least have a good starting first draft from agent-written text in places such as UI readouts, tooltips, various markdown files, docstrings, PR bodies, issue bodies, _et cetera_. I have tried to let frontier models draft this prose, and found myself constantly deleting and rewriting everything from scratch. That means spending more time on the task than if I had written it myself in the first place.
+However, as projects scale, it would be nice to have a good starting first draft from agent-written text in places such as UI readouts, tooltips, various markdown files, docstrings, PR bodies, issue bodies, _et cetera_. I have tried to let frontier models draft this prose, and found myself constantly deleting and rewriting everything from scratch. That means spending more time on the task than if I had written it myself in the first place.
 
 This is why I started this project.
 
