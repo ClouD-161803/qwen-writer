@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -12,6 +13,7 @@ DEFAULT_HOST = "http://127.0.0.1:11434"
 DEFAULT_RULES = Path(os.path.realpath(__file__)).parent.parent / "skills" / "writing" / "SKILL.md"
 DEFAULT_NUM_PREDICT = 1200
 DEFAULT_TEMPERATURE = 0.3
+LOG_BYTES = 8_000_000
 
 REGISTER_TASKS = {
     "notes": "You write notes in Claudio's Obsidian vault, in his voice.",
@@ -125,6 +127,20 @@ def chat(host, model, system, user, num_predict=DEFAULT_NUM_PREDICT, temperature
     return (data.get("message") or {}).get("content", "").strip()
 
 
+def record(**entry):
+    """Append an output to the local log, so that a hook can tell a draft from text that was written without it."""
+    path = Path(os.environ.get("QWEN_WRITER_LOG") or Path.home() / ".local" / "state" / "qwen-writer" / "drafts.jsonl")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"time": time.time(), **entry}) + "\n")
+        if path.stat().st_size > LOG_BYTES:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            path.write_text("".join(lines[len(lines) // 2:]), encoding="utf-8")
+    except OSError as exc:
+        print(f"qwen-writer: the draft was not recorded in {path}: {exc}", file=sys.stderr)
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(
         description="Draft or rewrite prose in Claudio's voice with local Ollama qwen-writer:27b."
@@ -197,6 +213,7 @@ def main(argv=None):
         print("qwen-writer: empty response from model", file=sys.stderr)
         return 2
 
+    record(mode=args.mode, register=args.register, brief=text, text=output)
     print(output)
     return 0
 
