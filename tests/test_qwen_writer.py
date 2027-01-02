@@ -64,6 +64,7 @@ class QwenWriterTests(unittest.TestCase):
     def run_cli(self, *args, stdin=None, rules=True, bin=BIN):
         env = dict(os.environ)
         env["OLLAMA_HOST"] = self.host
+        env["QWEN_WRITER_LOG"] = str(Path(self.tmp.name) / "drafts.jsonl")
         return subprocess.run(
             [str(bin), *(["--rules", str(self.rules)] if rules else []), *args],
             input=stdin,
